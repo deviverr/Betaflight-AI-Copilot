@@ -259,7 +259,11 @@ function formatBlackbox(analysis: BlackboxAnalysis, axis: string): string {
   for (const entry of axes) {
     lines.push(`\n[${entry.name}]`);
     lines.push(`  gyro RMS: ${entry.gyroRms.toFixed(1)} deg/s, peak ${entry.gyroPeak.toFixed(0)} deg/s`);
-    lines.push(`  PID error RMS: ${entry.errorRms.toFixed(1)}, peak ${entry.errorPeak.toFixed(0)}`);
+    lines.push(
+      entry.errorRms === null || entry.errorPeak === null
+        ? "  PID error: not available, the log has no setpoint"
+        : `  PID error RMS: ${entry.errorRms.toFixed(1)} deg/s, peak ${entry.errorPeak.toFixed(0)} deg/s`,
+    );
     if (entry.noisePeaks.length) {
       lines.push(
         `  gyro noise peaks: ${entry.noisePeaks
