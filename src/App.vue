@@ -26,15 +26,18 @@ const canSend = computed(
 );
 
 watch(
-  () => state.transcript.map((entry) => (entry.kind === "assistant" ? entry.text.length : 0)).join(),
+  () => [
+    pendingApproval.value?.entryId, // The confirmation buttons appear below the proposal.
+    ...state.transcript.map((entry) => (entry.kind === "assistant" ? entry.text.length : 0)),
+  ].join(),
   async () => {
-    await nextTick();
     const element = transcriptEl.value;
     if (!element) return;
-    // Only follow the stream when the user is already at the bottom.
-    if (element.scrollHeight - element.scrollTop - element.clientHeight < 200) {
-      element.scrollTop = element.scrollHeight;
-    }
+    // Only follow the stream when the user is already at the bottom. Measured
+    // before the new entry is drawn: a proposal can be taller than any margin.
+    const following = element.scrollHeight - element.scrollTop - element.clientHeight < 200;
+    await nextTick();
+    if (following) element.scrollTop = element.scrollHeight;
   },
 );
 

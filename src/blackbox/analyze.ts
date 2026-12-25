@@ -88,6 +88,14 @@ function headerOnlyAnalysis(fileName: string, bytes: Uint8Array, note: string): 
   };
 }
 
+/** Betaflight writes floats in the header as the hex of their bits: 0x3f800000 is 1.0. */
+export function headerFloat(text: string): number {
+  if (!/^0x[0-9a-f]{1,8}$/i.test(text.trim())) return Number(text);
+  const view = new DataView(new ArrayBuffer(4));
+  view.setUint32(0, Number(text));
+  return view.getFloat32(0);
+}
+
 function headerNotes(values: Map<string, string>): string[] {
   const notes: string[] = [];
   const interesting = [
@@ -114,7 +122,7 @@ function analyzeDecoded(fileName: string, log: DecodedLog): BlackboxAnalysis {
   const sampleRate = duration > 0 ? log.rows.length / duration : 1e6 / (log.header.frameIntervalUs || 125);
 
   // Gyro is logged in raw units; the header records the scale factor.
-  const gyroScale = Number(log.header.values.get("gyro_scale") ?? "0") || 0;
+  const gyroScale = headerFloat(log.header.values.get("gyro_scale") ?? "0") || 0;
   const toDegPerSec = gyroScale ? (gyroScale * 1e6) / (Math.PI / 180) / 1e6 : 1;
 
   const analysis = buildAnalysis(columns, sampleRate, toDegPerSec);

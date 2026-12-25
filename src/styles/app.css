@@ -182,6 +182,9 @@ pre {
   gap: 14px;
 }
 
+/* Without this a long conversation squeezes the cards and cuts off their buttons. */
+.transcript > * { flex: none; }
+
 .entry { max-width: 860px; }
 .entry.user {
   align-self: flex-end;

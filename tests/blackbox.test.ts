@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { readTag2_3S32, readTag8_4S16, parseHeader, decodeLog } from "../src/blackbox/decoder";
-import { fft, findNoisePeaks, analyzeCsv } from "../src/blackbox/analyze";
+import { fft, findNoisePeaks, analyzeCsv, headerFloat } from "../src/blackbox/analyze";
 
 function stream(bytes: number[]) {
   let pos = 0;
@@ -186,5 +186,12 @@ describe("analyzeCsv", () => {
     expect(analysis.axes.find((axis) => axis.name === "roll")!.gyroPeak).toBeGreaterThan(90);
     expect(analysis.motors!.saturationRatio).toBe(1);
     expect(analysis.notes.some((note) => note.includes("95% output"))).toBe(true);
+  });
+});
+
+describe("headerFloat", () => {
+  it("reads the scale Betaflight stores as float bits", () => {
+    expect(headerFloat("0x3f800000")).toBe(1);
+    expect(headerFloat("0.5")).toBe(0.5);
   });
 });

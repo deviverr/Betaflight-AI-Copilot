@@ -372,7 +372,7 @@ export class SimulatedFlightController {
           `Config size: 3612, Max available config: 16384\r\n` +
           `Gyros detected: gyro 1\r\n` +
           `System Uptime: ${Math.floor((Date.now() - this.startedAt) / 1000)} seconds\r\n` +
-          `Voltage: ${this.voltage().toFixed(2)} * 100V (6S battery - OK)\r\n` +
+          `Voltage: ${Math.round(this.voltage() * 100)} * 0.01V (6S battery - OK)\r\n` +
           `CPU:12%, cycle time: 125, GYRO rate: 8000, RX rate: 111, System rate: 9\r\n` +
           `Arming disable flags: CLI MSP\r\n`
         );

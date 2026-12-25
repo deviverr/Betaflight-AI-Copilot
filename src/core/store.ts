@@ -743,6 +743,7 @@ export async function sendMessage(text: string): Promise<void> {
         }
         assistantEntry.text += event.text;
       } else if (event.type === "tool_start") {
+        assistantEntry.streaming = false;
         toolEntry = push({
           id: nextId(),
           kind: "tool",
