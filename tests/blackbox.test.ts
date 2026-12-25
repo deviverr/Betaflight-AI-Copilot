@@ -231,6 +231,11 @@ describe("units", () => {
     expect(motors!.saturationRatio).toBe(0);
   });
 
+  it("recognises DShot when motor_output_limit lowers the high end", async () => {
+    const { motors } = await analyzeFile(bbl("H motorOutput:158,1647\n", rows(1, 1047)));
+    expect(motors!.meanOutput).toBeCloseTo(0.5, 2);
+  });
+
   it("undoes the factor of ten of high resolution logs", async () => {
     const { axes } = await analyzeFile(bbl("H blackbox_high_resolution:1\n", rows(10, 1500)));
     expect(axes[0].gyroPeak).toBeCloseTo(100, 5);

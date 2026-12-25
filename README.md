@@ -139,8 +139,8 @@ in the prompt.
 Every proposed setting is classified before it is shown to you, by exact name:
 
 - **safe**: tuning knobs. Wrong values fly badly; they do nothing on the bench
-  and the backup undoes them. Switching one off, or more than doubling or halving
-  it, counts as dangerous.
+  and the backup undoes them. Switching one on or off, or more than doubling or
+  halving it, counts as dangerous; small automatic steps add up.
 - **moderate**: OSD, LED, beeper, VTX, logging, names.
 - **dangerous**: motor output and ESC protocol, failsafe, GPS, arming,
   receiver, voltage limits, features, `resource`, `timer`, `mixer`, `serial`,
@@ -443,7 +443,7 @@ and does not change the shape of a noise spectrum.
 
 ```bash
 npm run dev         # dev server with hot reload
-npm test            # 215 tests
+npm test            # 225 tests
 npm run test:watch
 npm run typecheck   # vue-tsc, strict
 npm run build

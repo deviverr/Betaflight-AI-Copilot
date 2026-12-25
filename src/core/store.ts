@@ -12,7 +12,7 @@ import { decide, type PermissionMode } from "./permissions";
 import {
   saveBackup, loadBackups, restoreCommands, checkRestoreTarget, type Backup, type RestoreTarget,
 } from "./backup";
-import { checkAgainstBoard, findDrift, parseSettingInfo, readBack, restoreMismatches, type SettingInfo } from "./verify";
+import { checkAgainstBoard, findDrift, parseSettingInfo, readBack, restoreMismatches, settingId, type SettingInfo } from "./verify";
 import { cleanText, isCompleteDiff } from "./cliPolicy";
 import { analyzeFile, type BlackboxAnalysis } from "../blackbox/analyze";
 import { storage } from "./storage";
@@ -269,7 +269,7 @@ async function assertCannotArm(): Promise<void> {
   }
 }
 
-async function takeBackup(label: string, byAssistant = false): Promise<Backup> {
+async function takeBackup(label: string, origin: { byAssistant?: boolean; automatic?: boolean } = {}): Promise<Backup> {
   const text = await link.cli("diff all");
   if (!isCompleteDiff(text)) {
     throw new Error("The backup did not arrive completely, so nothing was written.");
@@ -283,7 +283,7 @@ async function takeBackup(label: string, byAssistant = false): Promise<Backup> {
     text,
     uid: link.identity?.uid,
     demo: state.demo,
-    byAssistant: byAssistant || undefined,
+    ...origin,
   });
   state.backups = loadBackups();
   const dropped = earlier.filter((item) => !state.backups.some((kept) => kept.id === item.id));
@@ -374,6 +374,8 @@ type WriteOutcome = { status: "applied" | "unverified" | "failed"; note: string 
  */
 async function writeToBoard(job: {
   backupLabel: string;
+  /** Applied under the permission mode, without a question. */
+  automatic?: boolean;
   commands: string[];
   /** Runs before the first command, on the board's current state. */
   before?: (dump: BetaflightConfig) => string[];
@@ -393,7 +395,7 @@ async function writeToBoard(job: {
   try {
     await ensureCli();
     await assertCannotArm();
-    backup = await takeBackup(job.backupLabel);
+    backup = await takeBackup(job.backupLabel, { automatic: job.automatic });
     const drift = job.before?.(await readDump()) ?? [];
     if (drift.length) {
       await readConfig();
@@ -499,7 +501,7 @@ export async function submitChangeSet(proposed: ChangeSet): Promise<string> {
   if (decision.action === "refuse") return refuse(decision.reason);
   // Stop pressed while the board was being read.
   if (abortController.value?.signal.aborted) return refuse("The user cancelled the turn.");
-  if (decision.action === "apply") return applyChangeSet(entry);
+  if (decision.action === "apply") return applyChangeSet(entry, true);
 
   return new Promise<string>((resolve) => {
     pendingApproval.value = { entryId: entry.id, resolve };
@@ -515,7 +517,11 @@ async function checkProposal(proposed: ChangeSet) {
       settings.set(change.key, parseSettingInfo(await link.cli(`get ${change.key}`), change.key));
     }
   }
-  return checkAgainstBoard(proposed, await readDump(), settings);
+  const prefix = chosenPrefix();
+  const chosen = new Map(
+    [...chosenValues].filter(([id]) => id.startsWith(prefix)).map(([id, value]) => [id.slice(prefix.length), value]),
+  );
+  return checkAgainstBoard(proposed, await readDump(), settings, chosen);
 }
 
 export async function approvePending(): Promise<void> {
@@ -543,7 +549,20 @@ export function rejectPending(reason = "The user declined these changes."): void
   pending.resolve(`Rejected: ${reason}`);
 }
 
-async function applyChangeSet(entry: ChangeSetEntry): Promise<string> {
+/** What each setting held before the first automatic change to it, or what the user last approved. */
+const chosenValues = new Map<string, string>();
+const chosenPrefix = () => `${link.identity?.uid ?? ""} `;
+
+function rememberChoice(changeSet: ChangeSet, prefix: string, automatic: boolean): void {
+  for (const change of changeSet.changes) {
+    if (change.kind !== "set") continue;
+    const id = prefix + settingId(change);
+    if (!automatic) chosenValues.set(id, change.newValue);
+    else if (!chosenValues.has(id) && change.oldValue !== undefined) chosenValues.set(id, change.oldValue);
+  }
+}
+
+async function applyChangeSet(entry: ChangeSetEntry, automatic = false): Promise<string> {
   const changeSet = entry.changeSet;
   const commands = toCliCommands(changeSet);
   if (!commands.length) {
@@ -553,11 +572,13 @@ async function applyChangeSet(entry: ChangeSetEntry): Promise<string> {
   }
 
   entry.note = "Writing. Do not unplug the board.";
+  rememberChoice(changeSet, chosenPrefix(), automatic);
   let outcome: WriteOutcome;
   try {
     outcome = await exclusive("writing changes", () =>
       writeToBoard({
         backupLabel: `before: ${changeSet.title}`,
+        automatic,
         commands,
         before: (dump) => findDrift(changeSet, dump),
         check: async () => readBack(changeSet, await readDump()),
@@ -681,7 +702,7 @@ const toolContext: ToolContext = {
   saveBackup: (label) =>
     exclusive("reading", async () => {
       await ensureCli();
-      return (await takeBackup(label, true)).id;
+      return (await takeBackup(label, { byAssistant: true })).id;
     }),
 };
 

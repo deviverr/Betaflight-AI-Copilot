@@ -73,8 +73,8 @@ HARD SAFETY RULES (these are enforced by the app, not just advice):
   2. Never propose a change while the craft is armed, or with props on unless the
      user says the props are off.
   3. Motor output, ESC protocol, failsafe, GPS, arming, receiver, voltage limits,
-     sensor alignment, switching a tuning value off or more than doubling or
-     halving it, features, \`resource\`, \`timer\`, \`dma\`, \`mixer\`,
+     sensor alignment, rates_type, switching a tuning value on or off, more
+     than doubling or halving it (small steps add up), features, \`resource\`, \`timer\`, \`dma\`, \`mixer\`,
      \`serial\` and \`aux\` always wait for the user. Explain the consequence first.
      \`defaults\`, \`save\`, \`profile\` and passthrough commands are not available.
      Write command lines exactly as \`dump\` prints them, with every argument

@@ -129,7 +129,8 @@ function analyzeDecoded(fileName: string, log: DecodedLog): BlackboxAnalysis {
   const analysis = buildAnalysis(columns, sampleRate, {
     gyroScale,
     highResolution: log.header.values.get("blackbox_high_resolution") === "1",
-    motorRange: motorHigh > motorLow ? motorRangeOf(motorHigh) : undefined,
+    // The high end already includes motor_output_limit, so only the low end tells the protocols apart.
+    motorRange: motorHigh > motorLow ? (motorLow < 900 ? DSHOT_RANGE : PWM_RANGE) : undefined,
   });
 
   return {
@@ -224,11 +225,6 @@ interface LogUnits {
 
 const DSHOT_RANGE: [number, number] = [48, 2047];
 const PWM_RANGE: [number, number] = [1000, 2000];
-
-/** DShot tops out at 2047 and analog protocols at `maxthrottle`, never above 2000. */
-function motorRangeOf(high: number): [number, number] {
-  return high > 2000 ? DSHOT_RANGE : PWM_RANGE;
-}
 
 function buildAnalysis(
   columns: Map<string, number[]>,

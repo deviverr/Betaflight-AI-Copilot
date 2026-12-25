@@ -58,7 +58,7 @@ const SAFE_SETTINGS = [
   /^(roll|pitch|yaw)_(rc_rate|srate|expo|rate_limit)$/,
   /^yaw_lowpass_hz$/,
   /^thr_(mid|expo|hover)$/,
-  /^(rates_type|quickrates_rc_expo)$/,
+  /^quickrates_rc_expo$/, // Not rates_type: it gives every stored rate another meaning.
   /^tpa_/,
   /^anti_gravity_/,
   /^iterm_/,
@@ -133,6 +133,9 @@ export function resolveChange(
   return change;
 }
 
+/** Forms whose effect the diff could not show and the read-back could not confirm. */
+const WHOLE_TABLE = /^(mmix|smix|rxrange) +(reset|load)\b|^beeper +-?all\b/i;
+
 /** Why a change must not reach the board at all, or null. */
 function problemWith(change: ProposedChange): string | null {
   if (!/^[a-z0-9_]+$/.test(change.key)) {
@@ -142,6 +145,12 @@ function problemWith(change: ProposedChange): string | null {
     return (
       `The copilot never issues "${change.key}": only configuration commands are allowed. Motor spin, ` +
       "erase, bootloader, passthrough and reset commands are for you to run in Betaflight Configurator."
+    );
+  }
+  if (change.kind === "command" && WHOLE_TABLE.test(renderCommand(change))) {
+    return (
+      `"${renderCommand(change).slice(0, 40)}" changes many entries at once and cannot be shown or checked line by line. ` +
+      "Write each entry separately, or use Betaflight Configurator."
     );
   }
   if (change.key.startsWith("simplified_")) {

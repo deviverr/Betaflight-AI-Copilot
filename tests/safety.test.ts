@@ -4,7 +4,7 @@ import { newChangeSet, renderDiff, resolveChange, toCliCommands, type ProposedCh
 import { parseConfig } from "../src/core/config";
 import { loadBackups, saveBackup } from "../src/core/backup";
 import { isCompleteDiff, restoreLines } from "../src/core/cliPolicy";
-import { currentValue, normalizeValue, parseSettingInfo, restoreMismatches } from "../src/core/verify";
+import { checkAgainstBoard, currentValue, normalizeValue, parseSettingInfo, restoreMismatches } from "../src/core/verify";
 import { storage } from "../src/core/storage";
 import {
   approvePending, clearTranscript, connect, connectDemo, disconnect, link, pendingApproval, previewRestore, reboot,
@@ -286,6 +286,19 @@ describe("command lines", () => {
     expect(state.config!.mixer).toBe("QUADX");
   });
 
+  it.each([["mmix", "reset"], ["smix", "reset"], ["mmix", "load QUADX"], ["rxrange", "reset"], ["beeper", "-ALL"]])(
+    "that change a whole table are refused: %s %s",
+    (key, value) => {
+      expect(resolveChange(state.config!, { kind: "command", key, value }).risk).toBe("blocked");
+    },
+  );
+
+  it("for ports are refused on firmware that no longer has them", () => {
+    const dump = parseConfig("set rx_uart = UART1");
+    const change = resolveChange(dump, { kind: "command", key: "serial", value: "0 64 115200 57600 0 115200" });
+    expect(checkAgainstBoard(newChangeSet("", "", [change]), dump, new Map()).problems.join()).toMatch(/_uart/);
+  });
+
   it("show the entry they replace", () => {
     const dump = parseConfig("vtxtable band 1 ONE A FACTORY 5865\nvtxtable band 3 THREE E FACTORY 5705\nbeeper -RX_LOST");
     const before = (key: string, value: string) =>
@@ -308,7 +321,7 @@ describe("while the board restarts", () => {
 });
 
 describe("large steps", () => {
-  it.each([["d_roll", "0"], ["d_roll", "90"], ["p_pitch", "10"]])("always ask: %s = %s", async (key, value) => {
+  it.each([["d_roll", "0"], ["d_roll", "90"], ["p_pitch", "10"], ["rates_type", "QUICK"]])("always ask: %s = %s", async (key, value) => {
     setMode("auto");
     const outcome = submitChangeSet(propose({ key, value }));
     await Promise.race([outcome, until(() => pendingApproval.value !== null)]);
@@ -317,6 +330,20 @@ describe("large steps", () => {
     rejectPending();
     await outcome;
   });
+});
+
+describe("small automatic steps", () => {
+  it("ask once they add up to a large one", async () => {
+    setMode("autoTune");
+    expect(await submitChangeSet(propose({ key: "d_pitch", value: "60" }))).toMatch(/^Applied/); // From 40.
+    const outcome = submitChangeSet(propose({ key: "d_pitch", value: "90" }));
+    await Promise.race([outcome, until(() => pendingApproval.value !== null)]);
+    expect(pendingApproval.value).not.toBeNull();
+    // What the user approves becomes the new starting point.
+    await approvePending();
+    expect(await outcome).toMatch(/^Applied/);
+    expect(await submitChangeSet(propose({ key: "d_pitch", value: "100" }))).toMatch(/^Applied/);
+  }, 20000);
 });
 
 describe("rates", () => {
@@ -461,6 +488,17 @@ describe("reading `get` output", () => {
 });
 
 describe("backups", () => {
+  it("keeps a board's first one through many automatic changes", () => {
+    const base = { craftName: "", firmware: "", uid: "u" };
+    saveBackup({ ...base, label: "first", text: "a" });
+    saveBackup({ ...base, label: "approved", text: "b" });
+    for (let i = 0; i < 40; i++) saveBackup({ ...base, label: `auto ${i}`, text: `t${i}`, automatic: true });
+    const labels = loadBackups().map((backup) => backup.label);
+    expect(labels).toHaveLength(25);
+    expect(labels[0]).toBe("auto 39");
+    expect(labels.slice(-2)).toEqual(["approved", "first"]);
+  });
+
   it("keeps the ones taken before writes when the model saves many", () => {
     const base = { craftName: "", firmware: "", uid: "u" };
     saveBackup({ ...base, label: "before a write", text: "good" });

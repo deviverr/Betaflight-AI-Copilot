@@ -22,6 +22,8 @@ export interface Backup {
   demo?: boolean;
   /** Asked for by the model, not taken before a write. Only a few of these are kept. */
   byAssistant?: boolean;
+  /** Taken before a change that applied without a question. */
+  automatic?: boolean;
 }
 
 const KEY = "bf-copilot.backups";
@@ -37,12 +39,25 @@ export function loadBackups(): Backup[] {
   }
 }
 
-/** Stores the list, dropping the oldest entries when the browser is out of space. */
+/**
+ * Removes the least useful backup: never the newest, and only as a last resort
+ * the first one of a board, which is how it was before this app touched it.
+ * Those before automatic changes go before those the user approved.
+ */
+function dropOne(backups: Backup[]): Backup[] {
+  const first = new Map(backups.map((backup) => [backup.uid ?? "", backup.id])); // The list is newest first.
+  const spare = backups.slice(1).filter((backup) => first.get(backup.uid ?? "") !== backup.id);
+  const drop = spare.filter((backup) => backup.automatic).at(-1) ?? spare.at(-1) ?? backups.at(-1);
+  return backups.filter((backup) => backup !== drop);
+}
+
+/** Stores the list, dropping entries when there are too many or the browser is out of space. */
 function persist(backups: Backup[]): boolean {
-  let keep = backups.slice(0, MAX_BACKUPS);
+  let keep = backups;
+  while (keep.length > MAX_BACKUPS) keep = dropOne(keep);
   while (!storage.set(KEY, JSON.stringify(keep))) {
     if (keep.length <= 1) return false;
-    keep = keep.slice(0, Math.ceil(keep.length / 2));
+    keep = dropOne(keep);
   }
   return true;
 }

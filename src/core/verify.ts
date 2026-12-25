@@ -91,8 +91,11 @@ const ENTRY_ARGUMENTS: Record<string, number> = {
 /** The words that say which entry a command line edits. */
 function entryOf(command: string, args: string): string {
   const list = words(args);
-  // `vtxtable band 3 ...` names one of several bands; `beeper -X` and `beeper X` are one switch.
-  const count = command === "vtxtable" && list[0] === "band" ? 2 : (ENTRY_ARGUMENTS[command] ?? list.length);
+  // `vtxtable band 3 ...` names one of several bands, `smix reverse 5 2 r` one servo and input;
+  // `beeper -X` and `beeper X` are one switch.
+  let count = ENTRY_ARGUMENTS[command] ?? list.length;
+  if (command === "vtxtable" && list[0] === "band") count = 2;
+  if (command === "smix" && list[0] === "reverse") count = 3;
   const entry = list.slice(0, count).join(" ");
   return command === "beeper" ? entry.replace(/^-/, "") : entry;
 }
@@ -113,13 +116,18 @@ export function currentValue(config: BetaflightConfig, change: ProposedChange): 
   return config.directives.find((line) => line.command === change.key && entryOf(line.command, line.args) === entry)?.args;
 }
 
-/** Switching a tuning value off, or more than doubling or halving it, is not fine tuning. */
-function isLargeStep(change: ProposedChange): boolean {
-  const from = Math.abs(Number(change.oldValue));
-  const to = Math.abs(Number(change.newValue));
-  if (!Number.isFinite(from) || !Number.isFinite(to) || from === to || from === 0) return false;
-  return to === 0 || to > from * 2 || to < from / 2;
+/** Switching a tuning value on or off, or more than doubling or halving it, is not fine tuning. */
+function isLargeStep(before: string | undefined, after: string): boolean {
+  if (before === after) return false;
+  if (/^off$/i.test(after) || /^off$/i.test(before ?? "")) return true;
+  const from = Math.abs(Number(before));
+  const to = Math.abs(Number(after));
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return false;
+  return from === 0 || to === 0 || to > from * 2 || to < from / 2;
 }
+
+/** Names one setting of one profile. */
+export const settingId = (change: ProposedChange) => `${scopeKey(change.scope)} ${change.key}`;
 
 /** ACTUAL and QUICK rates are stored in tens of deg/s, which is easy to get wrong by a factor of ten. */
 function rateHint(change: ProposedChange, changes: ProposedChange[], dump: BetaflightConfig): string | undefined {
@@ -141,6 +149,8 @@ export function checkAgainstBoard(
   changeSet: ChangeSet,
   dump: BetaflightConfig,
   settings: Map<string, SettingInfo | null>,
+  /** Values the user last had or chose, by `settingId`, so many small automatic steps add up. */
+  chosen: Map<string, string> = new Map(),
 ): { changeSet: ChangeSet; problems: string[] } {
   const problems: string[] = [];
   const seen = new Set<string>();
@@ -178,7 +188,17 @@ export function checkAgainstBoard(
       problems.push(`${change.key}: its current value could not be read`);
     }
 
-    if (change.risk === "safe" && isLargeStep(change)) change.risk = "dangerous";
+    if (
+      change.risk === "safe" &&
+      change.oldValue !== change.newValue &&
+      (isLargeStep(change.oldValue, change.newValue) ||
+        isLargeStep(chosen.get(settingId(change)) ?? change.oldValue, change.newValue))
+    ) {
+      change.risk = "dangerous";
+    }
+    if (change.kind === "command" && change.key === "serial" && !dump.directives.some((line) => line.command === "serial")) {
+      problems.push("this firmware assigns ports with the *_uart settings, not with serial lines");
+    }
 
     // Two values for one setting would make the diff show both and keep one.
     const target =
