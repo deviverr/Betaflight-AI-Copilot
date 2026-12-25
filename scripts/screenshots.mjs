@@ -8,6 +8,8 @@
  *
  *   npm run dev            # in one terminal
  *   node scripts/screenshots.mjs
+ *
+ * SCREENSHOT_CHANNEL=msedge or chrome uses an installed browser instead of Playwright's own.
  */
 import { chromium } from "playwright";
 import { mkdirSync } from "node:fs";
@@ -18,7 +20,7 @@ const VIEWPORT = { width: 1440, height: 940 };
 
 mkdirSync(OUT, { recursive: true });
 
-const browser = await chromium.launch();
+const browser = await chromium.launch({ channel: process.env.SCREENSHOT_CHANNEL });
 const page = await browser.newPage({
   viewport: VIEWPORT,
   deviceScaleFactor: 2,
@@ -54,7 +56,7 @@ await page.evaluate(async () => {
     id: "s2",
     kind: "tool",
     label: "read_config",
-    detail: "Read configuration (24 master settings)",
+    detail: "Read configuration (21 master settings)",
     state: "done",
   });
   state.transcript.push({
@@ -115,10 +117,12 @@ await page.waitForSelector(".changeset.pending", { timeout: 10000 });
 await page.waitForTimeout(500);
 await page.screenshot({ path: `${OUT}/03-proposal.png` });
 
-// --- 4. the exact CLI behind the diff --------------------------------------
-await page.click(".changeset.pending header button");
-await page.waitForTimeout(300);
-await page.screenshot({ path: `${OUT}/04-cli.png` });
+// --- 4. applied, after the restart and the read-back -----------------------
+await page.check(".changeset.pending .confirm input");
+await page.click(".changeset.pending footer button.primary");
+await page.waitForSelector(".changeset.applied", { timeout: 30000 });
+await page.waitForTimeout(500);
+await page.screenshot({ path: `${OUT}/04-applied.png` });
 
 // --- 5. light theme ---------------------------------------------------------
 await page.emulateMedia({ colorScheme: "light" });
