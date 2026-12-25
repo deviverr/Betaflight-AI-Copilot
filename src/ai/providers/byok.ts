@@ -64,8 +64,10 @@ export class ByokProvider implements AiProvider {
     if (settings.apiKey && !/^https:\/\//i.test(settings.baseUrl) && !isLoopback(settings.baseUrl)) {
       throw new ProviderError("Use an https:// endpoint: over plain HTTP the key could be read on the way.", this.id);
     }
-    this.settings = settings;
-    storage.set(STORAGE, JSON.stringify(settings));
+    // The endpoint can be typed by hand, so the protocol follows from it rather than from the preset.
+    const flavour = /^https:\/\/api\.anthropic\.com(\/|$)/i.test(settings.baseUrl) ? "anthropic" : "openai-compatible";
+    this.settings = { ...settings, flavour };
+    storage.set(STORAGE, JSON.stringify(this.settings));
   }
 
   async isAvailable(): Promise<boolean> {
