@@ -8,8 +8,10 @@ import {
   getSetting,
   scopeKey,
   type BetaflightConfig,
+  type ProfileKind,
   type Scope,
 } from "./config";
+import { DANGEROUS_COMMANDS, MODERATE_COMMANDS, lineProblem } from "./cliPolicy";
 
 export type Risk = "safe" | "moderate" | "dangerous" | "blocked";
 
@@ -32,70 +34,68 @@ export interface ChangeSet {
   summary: string;
   changes: ProposedChange[];
   createdAt: number;
+  /**
+   * The profiles the board was flying on. Writing to another profile selects
+   * it, and `save` would keep that selection, so these are selected again.
+   */
+  active?: Record<ProfileKind, number>;
 }
 
 /**
- * Tuning knobs: wrong values fly badly but cannot damage hardware on the bench
- * and are undone by restoring the backup.
+ * Tuning knobs, named exactly: wrong values fly badly but do nothing on the
+ * bench, and restoring the backup undoes them. Prefixes are not enough here —
+ * `yaw_expo` is a rate, `yaw_motors_reversed` flips the quad on take-off.
  */
-const SAFE_PREFIXES = [
-  "p_", "i_", "d_", "f_",
-  "gyro_lpf", "gyro_lowpass", "gyro_notch", "dyn_notch", "dterm_lpf", "dterm_lowpass",
-  "dterm_notch", "rpm_filter", "simplified_",
-  "roll_", "pitch_", "yaw_", "thr_", "rates_", "tpa_",
-  "anti_gravity", "iterm_", "feedforward_", "d_max", "dmax_",
-  "throttle_boost", "thrust_linear", "vbat_sag", "abs_control",
-  "angle_", "horizon_", "acro_trainer", "level_",
+const SAFE_SETTINGS = [
+  /^[pidfs]_(roll|pitch|yaw)$/,
+  /^d_(min|max)_/,
+  /^simplified_/,
+  /^gyro_(lpf\d|lowpass\d?|notch\d)_/,
+  /^dyn_notch_/,
+  /^dterm_/,
+  /^rpm_filter_/,
+  /^(roll|pitch|yaw)_(rc_rate|srate|expo|rate_limit)$/,
+  /^yaw_lowpass_hz$/,
+  /^thr_(mid|expo|hover)$/,
+  /^(rates_type|quickrates_rc_expo)$/,
+  /^tpa_/,
+  /^anti_gravity_/,
+  /^iterm_/,
+  /^feedforward_/,
+  /^throttle_boost/,
+  /^thrust_linear$/,
+  /^vbat_sag_compensation$/,
+  /^abs_control_/,
+  /^(angle|horizon|acro_trainer)_/,
+];
+
+/** Ordinary setup that neither moves a motor nor decides what happens on signal loss. */
+const MODERATE_SETTINGS = [
+  /^(osd|vtx|blackbox|beeper|led|ledstrip|vcd|displayport|frsky|telemetry_disabled)_/,
+  /^gps_(?!rescue)/,
+  /^rc_smoothing/,
+  /^(craft|pilot|profile|rateprofile)_name$/,
+  /^name$/,
 ];
 
 /**
- * Changes that alter how the aircraft is wired, powered or controlled. Real
- * consequences if wrong, but a normal part of setting a quad up.
+ * Everything else — motor output, ESC protocol, failsafe, GPS rescue, arming,
+ * receiver, voltage limits, sensor alignment, and any setting this app has
+ * never heard of — always waits for a person, in every mode.
  */
-const MODERATE_PREFIXES = [
-  "motor_", "dshot_", "esc_", "min_throttle", "max_throttle", "motor_output",
-  "vbat_", "ibata_", "battery_", "current_",
-  "failsafe_", "rx_", "serialrx_", "rssi_", "sbus_", "crsf_",
-  "gps_", "mag_", "baro_", "align_", "small_angle",
-  "vtx_", "osd_", "blackbox_", "beeper_", "led_",
-];
-
-/**
- * Things that change hardware mapping or wipe state. Always require explicit
- * confirmation, in every permission mode.
- */
-const DANGEROUS_COMMANDS = [
-  "resource", "timer", "dma", "board_name", "manufacturer_id", "mixer",
-  "defaults", "save_and_reboot", "servo", "smix", "mmix",
-];
-
-/**
- * Never issued by the AI under any mode: these spin motors, erase storage or
- * put the board into a bootloader where this app cannot reach it.
- */
-const BLOCKED_COMMANDS = [
-  "bl", "dfu", "msc", "mmc", "flash_erase", "flash_write", "erase",
-  "motor", "escprog", "esc4way", "dshotprog", "beacon",
-];
-
 export function classifyKey(key: string): Risk {
   const lower = key.toLowerCase();
-  if (BLOCKED_COMMANDS.includes(lower)) return "blocked";
-  if (DANGEROUS_COMMANDS.includes(lower)) return "dangerous";
-  if (SAFE_PREFIXES.some((prefix) => lower.startsWith(prefix))) return "safe";
-  if (MODERATE_PREFIXES.some((prefix) => lower.startsWith(prefix))) return "moderate";
-  // Unknown keys are treated as moderate rather than safe: a setting we do not
-  // recognise is exactly the one we should not auto-apply.
-  return "moderate";
+  if (SAFE_SETTINGS.some((pattern) => pattern.test(lower))) return "safe";
+  if (MODERATE_SETTINGS.some((pattern) => pattern.test(lower))) return "moderate";
+  return "dangerous";
 }
 
+/** Commands not on an allowlist are blocked: new firmware adds commands no blocklist knows. */
 export function classifyCommand(line: string): Risk {
   const head = line.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
-  if (BLOCKED_COMMANDS.includes(head)) return "blocked";
-  if (DANGEROUS_COMMANDS.includes(head)) return "dangerous";
-  if (head === "set") return classifyKey(line.trim().split(/\s+/)[1]?.split("=")[0] ?? "");
-  if (head === "feature") return "moderate";
-  return "moderate";
+  if (MODERATE_COMMANDS.has(head)) return "moderate";
+  if (DANGEROUS_COMMANDS.has(head)) return "dangerous";
+  return "blocked";
 }
 
 export function riskOf(changes: ProposedChange[]): Risk {
@@ -111,24 +111,51 @@ export function resolveChange(
   config: BetaflightConfig,
   input: { kind: ProposedChange["kind"]; key: string; value: string; reason?: string; scope?: Scope },
 ): ProposedChange {
-  const key = input.key.toLowerCase();
-  const risk = input.kind === "command" ? classifyCommand(`${key} ${input.value}`) : classifyKey(key);
+  const key = input.key.trim().toLowerCase();
+  const newValue = input.value.trim();
   const scope = input.scope ?? findScope(config, key) ?? defaultScopeFor(config, key);
   const change: ProposedChange = {
     kind: input.kind,
     key,
-    newValue: input.value.trim(),
-    scope,
+    newValue: input.kind === "feature" ? newValue.toLowerCase() : newValue,
+    scope: input.kind === "set" ? scope : { kind: "master" },
     oldValue: input.kind === "set" ? getSetting(config, key, scope) : undefined,
     reason: input.reason ?? "",
-    risk,
+    risk: input.kind === "command" ? classifyCommand(key) : input.kind === "set" ? classifyKey(key) : "dangerous",
   };
-  if (risk === "blocked") {
-    change.blockedReason =
-      "This command spins motors, erases storage, or reboots into a bootloader. " +
-      "The copilot never issues it — run it yourself in Betaflight Configurator if you need it.";
+  const problem = problemWith(change);
+  if (problem) {
+    change.risk = "blocked";
+    change.blockedReason = problem;
   }
   return change;
+}
+
+/** Why a change must not reach the board at all, or null. */
+function problemWith(change: ProposedChange): string | null {
+  if (!/^[a-z0-9_]+$/.test(change.key)) {
+    return `"${change.key.slice(0, 40)}" is not a single setting, feature or command name.`;
+  }
+  if (change.kind === "command" && change.risk === "blocked") {
+    return (
+      `The copilot never issues "${change.key}": only configuration commands are allowed. Motor spin, ` +
+      "erase, bootloader, passthrough and reset commands are for you to run in Betaflight Configurator."
+    );
+  }
+  if (change.kind === "feature" && change.newValue !== "on" && change.newValue !== "off") {
+    return `Feature ${change.key} needs the value "on" or "off".`;
+  }
+  if (!change.newValue) return `${change.key} has no value.`;
+  const problem = lineProblem(renderCommand(change));
+  return problem ? `The value for ${change.key} ${problem}.` : null;
+}
+
+function renderCommand(change: ProposedChange): string {
+  if (change.kind === "set") return `set ${change.key} = ${change.newValue}`;
+  if (change.kind === "feature") {
+    return `feature ${change.newValue === "off" ? "-" : ""}${change.key.toUpperCase()}`;
+  }
+  return `${change.key} ${change.newValue}`;
 }
 
 /**
@@ -147,18 +174,19 @@ function defaultScopeFor(config: BetaflightConfig, key: string): Scope {
 
 /** True when the change would write the value the board already holds. */
 export function isNoop(change: ProposedChange): boolean {
-  return change.kind === "set" && change.oldValue !== undefined && change.oldValue === change.newValue;
+  return change.oldValue !== undefined && change.oldValue === change.newValue;
 }
 
 /**
  * Renders a change set as the exact CLI lines that will be sent, including the
  * `profile` / `rateprofile` switches needed to put each `set` in the right
- * section, and a final `save`.
+ * section, the switch back to the active profiles, and a final `save`.
  */
 export function toCliCommands(changeSet: ChangeSet, options: { save?: boolean } = {}): string[] {
   const applicable = changeSet.changes.filter((c) => c.risk !== "blocked" && !isNoop(c));
   const commands: string[] = [];
-  let currentScope = "";
+  let currentScope = "master";
+  const selected = new Map<ProfileKind, number>();
 
   // Group by scope so we switch profiles once, not once per setting.
   const ordered = [...applicable].sort(
@@ -168,14 +196,18 @@ export function toCliCommands(changeSet: ChangeSet, options: { save?: boolean } 
   for (const change of ordered) {
     const key = scopeKey(change.scope);
     if (key !== currentScope) {
-      if (change.scope.kind === "profile") commands.push(`profile ${change.scope.index}`);
-      if (change.scope.kind === "rateprofile") commands.push(`rateprofile ${change.scope.index}`);
+      if (change.scope.kind !== "master") {
+        commands.push(key);
+        selected.set(change.scope.kind, change.scope.index);
+      }
       currentScope = key;
     }
-    if (change.kind === "set") commands.push(`set ${change.key} = ${change.newValue}`);
-    else if (change.kind === "feature") {
-      commands.push(`feature ${change.newValue === "off" ? "-" : ""}${change.key.toUpperCase()}`);
-    } else commands.push(`${change.key} ${change.newValue}`.trim());
+    commands.push(renderCommand(change));
+  }
+
+  for (const [kind, index] of selected) {
+    const active = changeSet.active?.[kind];
+    if (active !== undefined && active !== index) commands.push(`${kind} ${active}`);
   }
 
   if (options.save !== false && commands.length) commands.push("save");
@@ -190,19 +222,20 @@ export interface DiffLine {
   unchanged: boolean;
 }
 
+function describe(change: ProposedChange): string {
+  const name = change.kind === "feature" ? `feature ${change.key.toUpperCase()}` : change.key;
+  if (isNoop(change)) return `${name}: ${change.newValue}`;
+  const unknown = change.kind === "command" ? "(nothing set)" : "(default)";
+  return `${name}: ${change.oldValue ?? unknown} → ${change.newValue}`;
+}
+
 /** Human-readable diff lines for the approval panel. */
 export function renderDiff(changeSet: ChangeSet): DiffLine[] {
   return changeSet.changes.map((change) => ({
     scope: scopeKey(change.scope),
     risk: change.risk,
     unchanged: isNoop(change),
-    text: isNoop(change)
-      ? `${change.key}: ${change.newValue}`
-      : change.kind === "set"
-        ? `${change.key}: ${change.oldValue ?? "(default)"} → ${change.newValue}`
-        : change.kind === "feature"
-          ? `feature ${change.key.toUpperCase()} → ${change.newValue}`
-          : `${change.key} ${change.newValue}`,
+    text: describe(change),
   }));
 }
 

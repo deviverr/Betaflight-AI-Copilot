@@ -57,15 +57,13 @@ export async function* streamChatCompletions(
       signal: request.signal,
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${config.apiKey}`,
+        ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
         ...config.extraHeaders,
       },
       body: JSON.stringify({
         model: request.model,
         messages: toWireMessages(request.messages),
         tools: toWireTools(request.tools),
-        temperature: request.temperature ?? 0.3,
-        max_tokens: request.maxTokens ?? 4096,
         stream: true,
       }),
     });

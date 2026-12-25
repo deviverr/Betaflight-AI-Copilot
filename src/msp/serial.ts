@@ -39,6 +39,11 @@ export class SerialTransport {
     return this.port !== null;
   }
 
+  /** USB ids of the open port, so a reconnect only touches the same kind of device. */
+  get portInfo(): SerialPortInfo | null {
+    return this.port?.getInfo?.() ?? null;
+  }
+
   /**
    * Prompts the user to pick a port. Must be called from a user gesture —
    * the browser rejects `requestPort` otherwise.
@@ -87,7 +92,7 @@ export class SerialTransport {
         }
       } catch (error) {
         if (!this.closing) {
-          this.onClose(error instanceof Error ? error.message : String(error));
+          await this.lost(error instanceof Error ? error.message : String(error));
           return;
         }
       } finally {
@@ -100,7 +105,35 @@ export class SerialTransport {
       }
       if (streamEnded) break;
     }
-    if (!this.closing) this.onClose("Device disconnected");
+    if (!this.closing) await this.lost("Device disconnected");
+  }
+
+  /**
+   * The device went away on its own. The port object has to be released here:
+   * a board that reboots after `save` comes back on it, and opening a port that
+   * still looks open fails.
+   */
+  private async lost(reason: string): Promise<void> {
+    const port = this.port;
+    try {
+      this.reader?.releaseLock();
+    } catch {
+      // Released already.
+    }
+    this.reader = null;
+    try {
+      this.writer?.releaseLock();
+    } catch {
+      // Released already.
+    }
+    this.writer = null;
+    this.port = null;
+    this.onClose(reason);
+    try {
+      await port?.close();
+    } catch {
+      // The device is gone; there is nothing left to close.
+    }
   }
 
   async write(data: Uint8Array): Promise<void> {

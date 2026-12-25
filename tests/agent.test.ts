@@ -130,8 +130,26 @@ describe("executeTool", () => {
 
   it("refuses a resource assignment disguised as a read", async () => {
     const result = await executeTool("run_cli", JSON.stringify({ command: "resource MOTOR 1 B00" }), makeContext());
-    expect(result.content).toMatch(/would write/);
+    expect(result.content).toMatch(/not a read-only CLI command/);
   });
+
+  it.each([
+    "get p_pitch\nset p_pitch = 200", "get p_pitch\rmotor 1 1500", "feature MOTOR_STOP", "map TAER1234",
+    "mixer CUSTOM", "serial 0 0 0 0 0 0", "aux 0 0 0 900 2100 0 0", "gpspassthrough", "profile 1",
+    "resource MOTOR 1 B00 show", "beeper -ALL", "vtx 0 1 1 1 1 900 2100", "rc", "dump all # x", "defaults",
+  ])("never sends %j as a read", async (command) => {
+    let sent = false;
+    const context = makeContext({ runReadOnlyCli: async () => { sent = true; return ""; } });
+    await executeTool("run_cli", JSON.stringify({ command }), context);
+    expect(sent).toBe(false);
+  });
+
+  it.each(["get dyn_notch", "status", "diff all", "dump", "resource show all", "feature", "aux"])(
+    "allows %j", async (command) => {
+      const result = await executeTool("run_cli", JSON.stringify({ command }), makeContext());
+      expect(result.content).toBe(`output of ${command}`);
+    },
+  );
 
   it("allows read-only inspection", async () => {
     const result = await executeTool("run_cli", JSON.stringify({ command: "get p_pitch" }), makeContext());
@@ -191,6 +209,26 @@ describe("executeTool", () => {
   it("rejects an unknown tool name", async () => {
     const result = await executeTool("launch_missiles", "{}", makeContext());
     expect(result.content).toMatch(/unknown tool/);
+  });
+});
+
+describe("cancelling", () => {
+  it("runs none of the remaining tool calls, but answers each of them", async () => {
+    const abort = new AbortController();
+    const ran: string[] = [];
+    const provider = new ScriptedProvider([[
+      { type: "tool_call", call: { id: "a", name: "run_cli", arguments: '{"command":"status"}' } },
+      { type: "tool_call", call: { id: "b", name: "propose_changes", arguments: "{}" } },
+    ]]);
+    const context = makeContext({
+      runReadOnlyCli: async (command) => { ran.push(command); abort.abort(); return "ok"; },
+      submitChangeSet: async () => { ran.push("write"); return "Applied."; },
+    });
+    const { messages } = await collect(runAgent([{ role: "user", content: "go" }], {
+      provider, model: "test", supportsTools: true, systemPrompt: "sys", context, signal: abort.signal,
+    }));
+    expect(ran).toEqual(["status"]);
+    expect(messages.filter((message: any) => message.role === "tool").map((message: any) => message.toolCallId)).toEqual(["a", "b"]);
   });
 });
 

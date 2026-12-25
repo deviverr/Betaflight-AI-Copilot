@@ -4,7 +4,8 @@
  * It lets someone try the copilot end to end — connect, read a config, get a
  * proposal, approve it, watch it apply — without owning a quad or plugging
  * anything in. It speaks the real MSP framing and the real CLI grammar, so it
- * exercises the same code path the hardware does; only the wire is fake.
+ * exercises the same code path the hardware does; only the wire is fake. The
+ * response formats follow `src/main/cli/cli.c` of Betaflight 4.5.1.
  *
  * The simulated craft is an ordinary 5-inch 6S freestyle build with a few
  * deliberately imperfect settings, so the copilot has something to find.
@@ -28,7 +29,6 @@ const MASTER: Record<string, string> = {
   rpm_filter_harmonics: "3",
   motor_poles: "14",
   motor_pwm_protocol: "DSHOT600",
-  motor_output_limit: "100",
   vbat_max_cell_voltage: "435",
   vbat_min_cell_voltage: "330",
   vbat_warning_cell_voltage: "350",
@@ -83,14 +83,8 @@ const RATEPROFILE_0: Record<string, string> = {
 };
 
 const DIRECTIVES = [
-  "board_name SPEEDYBEEF405V4",
-  "manufacturer_id SPBE",
-  "mixer QUADX",
-  "feature -RX_PARALLEL_PWM",
-  "feature RX_SERIAL",
-  "feature TELEMETRY",
-  "feature AIRMODE",
-  "feature OSD",
+  "resource MOTOR 1 B00",
+  "resource MOTOR 2 B01",
   "serial 0 64 115200 57600 0 115200",
   "serial 1 1024 115200 57600 0 115200",
   "aux 0 0 0 1700 2100 0 0",
@@ -99,6 +93,99 @@ const DIRECTIVES = [
   "vtxtable bands 5",
 ];
 
+const FEATURES: Record<string, boolean> = {
+  RX_PARALLEL_PWM: false,
+  RX_SERIAL: true,
+  MOTOR_STOP: false,
+  SOFTSERIAL: false,
+  GPS: false,
+  TELEMETRY: true,
+  LED_STRIP: false,
+  OSD: true,
+  AIRMODE: true,
+  ESC_SENSOR: false,
+};
+
+/** Settings the board knows but that hold their default, so `diff` leaves them out. */
+const MASTER_DEFAULTS: Record<string, string> = {
+  gyro_rpm_notch_q: "500",
+  min_throttle: "1070",
+  yaw_motors_reversed: "OFF",
+  failsafe_delay: "15",
+  osd_units: "METRIC",
+  craft_name: "Demo Freestyle 5",
+};
+const PROFILE_DEFAULTS: Record<string, string> = {
+  d_min_roll: "0",
+  d_min_pitch: "0",
+  simplified_pids_mode: "OFF",
+  simplified_master_multiplier: "100",
+  iterm_relax: "RP",
+  iterm_relax_type: "SETPOINT",
+  throttle_boost: "5",
+  thrust_linear: "0",
+  dyn_idle_min_rpm: "0",
+  yaw_lowpass_hz: "100",
+  abs_control_gain: "0",
+  motor_output_limit: "100",
+  dterm_lpf1_static_hz: "75",
+};
+
+/** Settings that take words instead of numbers. Everything else is numeric. */
+const CHOICES: Record<string, string[]> = {
+  dshot_bidir: ["OFF", "ON"],
+  yaw_motors_reversed: ["OFF", "ON"],
+  osd_warn_batt_not_full: ["OFF", "ON"],
+  osd_units: ["IMPERIAL", "METRIC", "BRITISH"],
+  motor_pwm_protocol: ["PWM", "ONESHOT125", "MULTISHOT", "DSHOT150", "DSHOT300", "DSHOT600"],
+  serialrx_provider: ["SPEK2048", "SBUS", "CRSF", "GHST"],
+  failsafe_procedure: ["AUTO-LAND", "DROP", "GPS-RESCUE"],
+  blackbox_sample_rate: ["1/1", "1/2", "1/4", "1/8", "1/16"],
+  rates_type: ["BETAFLIGHT", "RACEFLIGHT", "KISS", "ACTUAL", "QUICK"],
+  simplified_pids_mode: ["OFF", "RP", "RPY"],
+  iterm_relax: ["OFF", "RP", "RPY", "RP_INC", "RPY_INC"],
+  iterm_relax_type: ["GYRO", "SETPOINT"],
+};
+const RANGES: [RegExp, number, number][] = [
+  [/^[pidf]_(roll|pitch|yaw)$/, 0, 250],
+  [/^d_(min|max)_/, 0, 250],
+  [/_expo$/, 0, 100],
+  [/_(hz|cutoff)$/, 0, 1000],
+  [/^motor_output_limit$/, 1, 100],
+  [/_cell_voltage$/, 100, 500],
+  [/^motor_poles$/, 4, 255],
+  [/^(roll|pitch|yaw)_(rc_rate|srate)$/, 0, 255],
+];
+
+const PROFILE_COUNT = 3;
+
+/** What survives a reboot. */
+interface Eeprom {
+  master: Record<string, string>;
+  profiles: Record<string, string>[];
+  rateProfiles: Record<string, string>[];
+  activeProfile: number;
+  activeRateProfile: number;
+  features: Record<string, boolean>;
+  directives: string[];
+}
+
+function factorySettings(): Eeprom {
+  const copies = (values: Record<string, string>) =>
+    Array.from({ length: PROFILE_COUNT }, () => ({ ...values }));
+  return {
+    master: { ...MASTER, ...MASTER_DEFAULTS },
+    profiles: copies({ ...PROFILE_0, ...PROFILE_DEFAULTS }),
+    rateProfiles: copies(RATEPROFILE_0),
+    activeProfile: 0,
+    activeRateProfile: 0,
+    features: { ...FEATURES },
+    directives: [...DIRECTIVES],
+  };
+}
+
+export const DEMO_CRAFT_NAME = "Demo Freestyle 5";
+
 export class SimulatedFlightController {
   private controller!: ReadableStreamDefaultController<Uint8Array>;
   private parser = new MspParser();
@@ -106,16 +193,20 @@ export class SimulatedFlightController {
   private cli = false;
   private opened = false;
 
-  private master = { ...MASTER };
-  private profile = { ...PROFILE_0 };
-  private rateProfile = { ...RATEPROFILE_0 };
-  private activeProfile = 0;
-  private activeRateProfile = 0;
-  /** Which section subsequent `set` commands land in, as on a real board. */
-  private scope: "master" | "profile" | "rateprofile" = "master";
+  /** Working copy the CLI edits; lost on reboot unless saved. */
+  private ram: Eeprom;
 
   private startedAt = Date.now();
   private savedCount = 0;
+
+  constructor(private eeprom: Eeprom = factorySettings()) {
+    this.ram = structuredClone(eeprom);
+  }
+
+  /** The same board after a reboot: only what was saved is still there. */
+  reboot(): SimulatedFlightController {
+    return new SimulatedFlightController(this.eeprom);
+  }
 
   readable = new ReadableStream<Uint8Array>({
     start: (controller) => {
@@ -165,7 +256,9 @@ export class SimulatedFlightController {
       const incoming = new TextDecoder().decode(chunk);
       for (const line of incoming.split(/\r?\n/)) {
         if (!line.trim()) continue;
-        this.text(`${line}\r\n${this.runCli(line.trim())}# `);
+        const output = this.runCli(line.trim());
+        // `save` and `exit` reboot instead of printing another prompt.
+        this.text(`${line}\r\n${output}${this.cli ? "\r\n# " : ""}`);
       }
       return;
     }
@@ -190,7 +283,10 @@ export class SimulatedFlightController {
     switch (command) {
       case "exit":
       case "save":
-        if (command === "save") this.savedCount++;
+        if (command === "save") {
+          this.savedCount++;
+          this.eeprom = structuredClone(this.ram);
+        }
         this.cli = false;
         this.parser.reset();
         // A real board reboots here and the USB device re-enumerates.
@@ -201,50 +297,69 @@ export class SimulatedFlightController {
             // Already closed.
           }
         }, 50);
-        return command === "save" ? "Saving\r\n" : "Leaving CLI mode\r\n";
+        return command === "save"
+          ? "\r\n# saving\r\n"
+          : "\r\n# leaving CLI mode, unsaved changes lost\r\n";
 
       case "profile":
+      case "rateprofile": {
+        const active = command === "profile" ? "activeProfile" : "activeRateProfile";
         if (rest.length) {
-          this.activeProfile = Number(rest[0]) || 0;
-          this.scope = "profile";
-          return `profile ${this.activeProfile}\r\n`;
+          const index = Number(rest[0]);
+          if (!(index >= 0 && index < PROFILE_COUNT)) {
+            return this.error(command, `${command.toUpperCase()} OUTSIDE OF [0..${PROFILE_COUNT - 1}]`);
+          }
+          this.ram[active] = index;
         }
-        return `profile ${this.activeProfile}\r\n`;
+        return `${command} ${this.ram[active]}\r\n`;
+      }
 
-      case "rateprofile":
-        if (rest.length) {
-          this.activeRateProfile = Number(rest[0]) || 0;
-          this.scope = "rateprofile";
-          return `rateprofile ${this.activeRateProfile}\r\n`;
-        }
-        return `rateprofile ${this.activeRateProfile}\r\n`;
+      case "defaults":
+        if (rest.join(" ") !== "nosave") return this.error("defaults", "PARSING FAILED");
+        this.ram = factorySettings();
+        return "\r\n# resetting to defaults\r\n";
 
       case "get": {
-        const key = rest[0]?.toLowerCase() ?? "";
-        const value = this.lookup(key);
-        return value === undefined
-          ? `###ERROR: INVALID NAME: ${key}###\r\n`
-          : `${key} = ${value}\r\n`;
+        const wanted = rest[0]?.toLowerCase() ?? "";
+        const names = this.settingNames().filter((name) => name.includes(wanted));
+        if (!names.length) return this.error("get", `INVALID NAME: ${wanted}`);
+        return names.map((name) => this.describe(name)).join("\r\n");
       }
 
       case "set": {
-        const assignment = rest.join(" ");
-        const match = assignment.match(/^([a-z0-9_]+)\s*=\s*(.+)$/i);
-        if (!match) return "###ERROR: PARSE ERROR###\r\n";
-        const [, key, value] = match;
-        const lower = key.toLowerCase();
-        if (this.lookup(lower) === undefined && !this.isKnownDefault(lower)) {
-          return `###ERROR: INVALID NAME: ${lower}###\r\n`;
-        }
-        this.assign(lower, value.trim());
-        return `${lower} set to ${value.trim()}\r\n`;
+        const match = rest.join(" ").match(/^([a-z0-9_]+)\s*=\s*(.*)$/i);
+        if (!match) return this.error("set", "PARSING FAILED");
+        const key = match[1].toLowerCase();
+        const home = this.home(key);
+        if (!home) return this.error("set", `INVALID NAME: ${rest.join(" ")}`);
+        const value = this.accept(key, match[2].trim());
+        if (value === null) return `${this.error("set", "INVALID VALUE")}${this.limits(key)}\r\n`;
+        home.values[key] = value;
+        return `${key} set to ${value}\r\n`;
       }
 
       case "feature": {
-        const name = rest.join(" ");
-        if (!name) return DIRECTIVES.filter((d) => d.startsWith("feature")).join("\r\n") + "\r\n";
-        return `Enabled/disabled ${name}\r\n`;
+        const name = rest.join(" ").toUpperCase();
+        const names = Object.keys(this.ram.features);
+        if (!name) return `Enabled: ${names.filter((item) => this.ram.features[item]).join(" ")} \r\n`;
+        if (name === "LIST") return `Available: ${names.join(" ")}\r\n`;
+        const bare = name.replace(/^-/, "");
+        if (!(bare in this.ram.features)) return this.error("feature", `INVALID NAME: ${bare}`);
+        this.ram.features[bare] = name === bare;
+        return `${name === bare ? "Enabled" : "Disabled"} ${bare}\r\n`;
       }
+
+      case "board_name":
+      case "manufacturer_id":
+        return `${command} ${command === "board_name" ? "SPEEDYBEEF405V4" : "SPBE"}\r\n`;
+
+      case "mixer":
+        return "Mixer: QUADX\r\n";
+
+      case "aux":
+      case "serial":
+      case "vtxtable":
+        return this.directive(command, rest, 1);
 
       case "diff":
       case "dump":
@@ -259,7 +374,7 @@ export class SimulatedFlightController {
           `System Uptime: ${Math.floor((Date.now() - this.startedAt) / 1000)} seconds\r\n` +
           `Voltage: ${this.voltage().toFixed(2)} * 100V (6S battery - OK)\r\n` +
           `CPU:12%, cycle time: 125, GYRO rate: 8000, RX rate: 111, System rate: 9\r\n` +
-          `Arming disable flags: none\r\n`
+          `Arming disable flags: CLI MSP\r\n`
         );
 
       case "version":
@@ -269,70 +384,116 @@ export class SimulatedFlightController {
         );
 
       case "resource":
-        return "Currently active IO resource assignments:\r\n(reboot to update)\r\n";
+        if (rest[0]?.toLowerCase() === "show") {
+          return "Currently active IO resource assignments:\r\n(reboot to update)\r\n";
+        }
+        return this.directive(command, rest, 2);
 
       case "help":
         return "Available commands: get, set, diff, dump, status, version, save, exit\r\n";
 
       default:
-        return `###ERROR: UNKNOWN COMMAND: ${command}###\r\n`;
+        return this.error("input", "UNKNOWN COMMAND, TRY 'HELP'");
     }
   }
 
-  private lookup(key: string): string | undefined {
-    return this.master[key] ?? this.profile[key] ?? this.rateProfile[key];
+  private error(command: string, message: string): string {
+    return `###ERROR IN ${command}: ${message}###\r\n`;
   }
 
-  /** Settings the board knows but that currently hold their default value. */
-  private isKnownDefault(key: string): boolean {
-    return [
-      "d_min_roll", "d_min_pitch", "simplified_pids_mode", "simplified_master_multiplier",
-      "iterm_relax", "iterm_relax_type", "throttle_boost", "thrust_linear",
-      "dyn_idle_min_rpm", "gyro_rpm_notch_q", "yaw_lowpass_hz", "abs_control_gain",
-    ].includes(key);
+  /** Which section a setting lives in, following the selected profiles. */
+  private home(key: string): { section: string; values: Record<string, string> } | null {
+    const { master, profiles, rateProfiles, activeProfile, activeRateProfile } = this.ram;
+    if (key in master) return { section: "", values: master };
+    if (key in profiles[activeProfile]) {
+      return { section: `profile ${activeProfile}`, values: profiles[activeProfile] };
+    }
+    if (key in rateProfiles[activeRateProfile]) {
+      return { section: `rateprofile ${activeRateProfile}`, values: rateProfiles[activeRateProfile] };
+    }
+    return null;
   }
 
-  private assign(key: string, value: string): void {
-    if (key in this.master) this.master[key] = value;
-    else if (key in this.profile) this.profile[key] = value;
-    else if (key in this.rateProfile) this.rateProfile[key] = value;
-    else if (this.scope === "profile") this.profile[key] = value;
-    else if (this.scope === "rateprofile") this.rateProfile[key] = value;
-    else this.master[key] = value;
+  private settingNames(): string[] {
+    return [this.ram.master, this.ram.profiles[0], this.ram.rateProfiles[0]].flatMap(Object.keys);
+  }
+
+  private range(key: string): [number, number] {
+    const match = RANGES.find(([pattern]) => pattern.test(key));
+    return match ? [match[1], match[2]] : [0, 10000];
+  }
+
+  private limits(key: string): string {
+    if (CHOICES[key]) return `Allowed values: ${CHOICES[key].join(", ")}`;
+    if (key === "craft_name") return "String length: 1 - 16";
+    const [min, max] = this.range(key);
+    return `Allowed range: ${min} - ${max}`;
+  }
+
+  /** The stored form of a value, or null. Numbers go through `atoi`, as in the firmware. */
+  private accept(key: string, value: string): string | null {
+    if (CHOICES[key]) {
+      return CHOICES[key].find((choice) => choice.toLowerCase() === value.toLowerCase()) ?? null;
+    }
+    if (key === "craft_name") return value.length >= 1 && value.length <= 16 ? value : null;
+    const number = parseInt(value, 10) || 0;
+    const [min, max] = this.range(key);
+    return number >= min && number <= max ? String(number) : null;
+  }
+
+  private describe(key: string): string {
+    const home = this.home(key)!;
+    const section = home.section ? `${home.section}\r\n` : "";
+    return `${key} = ${home.values[key]}\r\n${section}${this.limits(key)}\r\n`;
+  }
+
+  /** Prints or replaces a line such as `aux 0 ...`, whose first arguments name the entry. */
+  private directive(command: string, args: string[], entryLength: number): string {
+    const lines = this.ram.directives;
+    if (!args.length) return lines.filter((line) => line.startsWith(`${command} `)).join("\r\n") + "\r\n";
+    if (args.length <= entryLength) return this.error(command, "INVALID ARGUMENT COUNT");
+    const prefix = `${command} ${args.slice(0, entryLength).join(" ")} `;
+    const index = lines.findIndex((line) => line.startsWith(prefix));
+    const line = `${command} ${args.join(" ")}`;
+    if (index === -1) lines.push(line);
+    else lines[index] = line;
+    return `${line}\r\n`;
   }
 
   private dump(full: boolean): string {
-    const lines: string[] = [
-      "# version",
+    const { master, profiles, rateProfiles, activeProfile, activeRateProfile, features } = this.ram;
+    const settings = (values: Record<string, string>, defaults: Record<string, string>) =>
+      Object.entries(values)
+        .filter(([key, value]) => full || defaults[key] !== value)
+        .map(([key, value]) => `set ${key} = ${value}`);
+
+    const lines = [
+      "", "# version",
       "# Betaflight / STM32F405 (S405) 4.5.1 Jun 20 2024 / 09:20:15 (77d01ba3b) MSP API: 1.46",
-      "",
-      "# name: Demo Freestyle 5",
-      "",
-      "# " + (full ? "dump" : "diff") + " all",
-      "",
+      "", "# start the command batch", "batch start", "",
     ];
-    lines.push(...DIRECTIVES.filter((d) => !d.startsWith("feature")));
-    lines.push("");
-    lines.push("# feature");
-    lines.push(...DIRECTIVES.filter((d) => d.startsWith("feature")));
-    lines.push("");
-    lines.push("# master");
-    for (const [key, value] of Object.entries(this.master)) lines.push(`set ${key} = ${value}`);
-    lines.push("");
-    lines.push(`profile ${this.activeProfile}`);
-    lines.push("");
-    lines.push(`# profile ${this.activeProfile}`);
-    for (const [key, value] of Object.entries(this.profile)) lines.push(`set ${key} = ${value}`);
-    lines.push("");
-    lines.push(`rateprofile ${this.activeRateProfile}`);
-    lines.push("");
-    lines.push(`# rateprofile ${this.activeRateProfile}`);
-    for (const [key, value] of Object.entries(this.rateProfile)) lines.push(`set ${key} = ${value}`);
-    lines.push("");
-    lines.push("# restore original profile selection");
-    lines.push(`profile ${this.activeProfile}`);
-    lines.push(`rateprofile ${this.activeRateProfile}`);
-    lines.push("");
+    if (!full) lines.push("# reset configuration to default settings", "defaults nosave", "");
+    lines.push(
+      "board_name SPEEDYBEEF405V4", "manufacturer_id SPBE",
+      "mcu_id dea0514d0011223344556677", "signature ", "",
+      `# name: ${master.craft_name}`, "",
+      "# resources", ...this.ram.directives.filter((line) => line.startsWith("resource")), "",
+      "# feature",
+      ...Object.keys(features).filter((name) => full || !features[name]).map((name) => `feature -${name}`),
+      ...Object.keys(features).filter((name) => features[name]).map((name) => `feature ${name}`), "",
+      "# mixer", "mixer QUADX", "",
+      ...this.ram.directives.filter((line) => !line.startsWith("resource")), "",
+      "# master", ...settings(master, MASTER_DEFAULTS), "",
+    );
+    profiles.forEach((values, index) => {
+      lines.push(`profile ${index}`, "", `# profile ${index}`, ...settings(values, PROFILE_DEFAULTS), "");
+    });
+    lines.push("# restore original profile selection", `profile ${activeProfile}`, "");
+    rateProfiles.forEach((values, index) => {
+      lines.push(`rateprofile ${index}`, "", `# rateprofile ${index}`, ...settings(values, {}), "");
+    });
+    lines.push("# restore original rateprofile selection", `rateprofile ${activeRateProfile}`, "");
+    lines.push("# save configuration", "save");
     return lines.join("\r\n") + "\r\n";
   }
 
@@ -362,7 +523,7 @@ export class SimulatedFlightController {
         return this.reply(code, payload);
       }
       case MSP.NAME:
-        return this.reply(code, encoder.encode("Demo Freestyle 5"));
+        return this.reply(code, encoder.encode(this.ram.master.craft_name));
       case MSP.UID:
         // A fixed, obviously fake UID so demo sessions are distinguishable.
         return this.reply(code, new Uint8Array([

@@ -4,18 +4,10 @@
  * which hands a change set to the permission layer.
  */
 import type { ToolDefinition } from "./types";
-import type { BetaflightConfig } from "../core/config";
-import { summarizeForModel } from "../core/config";
+import { activeIndex, summarizeForModel, type BetaflightConfig, type Scope } from "../core/config";
 import { newChangeSet, resolveChange, type ChangeSet } from "../core/changeset";
+import { READ_ONLY_HELP, cleanText, isReadOnlyCommand } from "../core/cliPolicy";
 import type { BlackboxAnalysis } from "../blackbox/analyze";
-
-/** CLI commands the model may run directly: all of them read-only. */
-const READ_ONLY_CLI = [
-  "get", "status", "version", "dump", "diff", "resource", "timer", "dma",
-  "tasks", "rc", "adjrange", "aux", "serial", "feature", "map", "mixer",
-  "vtx", "led", "beeper", "sd_info", "gpspassthrough", "battery", "profile",
-  "rateprofile", "help",
-];
 
 export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
@@ -52,9 +44,9 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "propose_changes",
     description:
-      "Propose a set of configuration changes. The app shows them to the user as a diff, applies " +
-      "them according to the current permission mode, saves to EEPROM and reboots the flight " +
-      "controller. This is the only way to write anything.",
+      "Propose a set of configuration changes. The app checks every value against the board, shows " +
+      "the user a diff, applies it according to the current permission mode, saves to EEPROM and " +
+      "reboots the flight controller. This is the only way to write anything.",
     parameters: {
       type: "object",
       properties: {
@@ -78,8 +70,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
               value: { type: "string", description: "New value. For a feature use \"on\" or \"off\"." },
               scope: {
                 type: "string",
-                description: "\"master\", \"profile\" or \"rateprofile\". Omit to let the app place it automatically.",
-                enum: ["master", "profile", "rateprofile"],
+                description: "\"master\", \"profile\", \"rateprofile\" or \"battery_profile\". Omit to use the active one.",
+                enum: ["master", "profile", "rateprofile", "battery_profile"],
               },
               scopeIndex: { type: "number", description: "Profile or rate profile index. Defaults to the active one." },
               reason: { type: "string", description: "Why this specific value, in one line." },
@@ -95,7 +87,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: "read_telemetry",
     description:
       "Read live values from the flight controller: pack voltage, current draw, mAh consumed, " +
-      "RSSI, gyro loop cycle time, I2C error count and arming flags.",
+      "RSSI, gyro loop cycle time, I2C error count and arming flags. While the board is in CLI mode, " +
+      "which is most of the time, this returns the text of the `status` command instead.",
     parameters: { type: "object", properties: {}, required: [] },
   },
   {
@@ -130,7 +123,8 @@ export interface ToolContext {
   getConfig(): BetaflightConfig | null;
   refreshConfig(full: boolean): Promise<BetaflightConfig>;
   runReadOnlyCli(command: string): Promise<string>;
-  readTelemetry(): Promise<Record<string, number>>;
+  /** Numbers over MSP, or the output of `status` while the board is in its CLI. */
+  readTelemetry(): Promise<Record<string, number> | string>;
   getBlackbox(): BlackboxAnalysis | null;
   submitChangeSet(changeSet: ChangeSet): Promise<string>;
   saveBackup(label: string): Promise<string>;
@@ -167,17 +161,12 @@ export async function executeTool(
     case "run_cli": {
       if (!context.isConnected()) return { content: "Error: no flight controller is connected." };
       const command = String(args.command ?? "").trim();
-      const head = command.split(/\s+/)[0]?.toLowerCase() ?? "";
-      if (!READ_ONLY_CLI.includes(head)) {
+      if (!isReadOnlyCommand(command)) {
         return {
           content:
-            `Error: "${head}" is not a read-only CLI command. ` +
-            `Use propose_changes to write anything. Allowed here: ${READ_ONLY_CLI.join(", ")}.`,
+            `Error: "${command.slice(0, 80)}" is not a read-only CLI command. ` +
+            `Use propose_changes to write anything. Allowed here, one per call: ${READ_ONLY_HELP}.`,
         };
-      }
-      // `resource`, `profile` and `rateprofile` are read-only only without arguments.
-      if (["resource", "profile", "rateprofile", "timer", "dma"].includes(head) && /\s\S/.test(command) && !/\bshow\b/.test(command)) {
-        return { content: `Error: "${command}" would write. Use propose_changes.` };
       }
       const output = await context.runReadOnlyCli(command);
       return { content: output || "(no output)", display: { kind: "text", text: `$ ${command}` } };
@@ -191,15 +180,11 @@ export async function executeTool(
 
       const changes = inputs.map((input) =>
         resolveChange(config, {
-          kind: input.kind === "feature" || input.kind === "command" ? input.kind : "set",
-          key: String(input.key ?? ""),
-          value: String(input.value ?? ""),
-          reason: String(input.reason ?? ""),
-          scope: input.scope
-            ? input.scope === "master"
-              ? { kind: "master" }
-              : { kind: input.scope, index: Number(input.scopeIndex ?? (input.scope === "profile" ? config.activeProfile : config.activeRateProfile)) }
-            : undefined,
+          kind: input?.kind === "feature" || input?.kind === "command" ? input.kind : "set",
+          key: String(input?.key ?? ""),
+          value: String(input?.value ?? ""),
+          reason: String(input?.reason ?? ""),
+          scope: parseScope(config, input?.scope, input?.scopeIndex),
         }),
       );
 
@@ -207,9 +192,8 @@ export async function executeTool(
       if (blocked.length) {
         return {
           content:
-            `Refused: ${blocked.map((c) => c.key).join(", ")} ` +
-            `${blocked.length === 1 ? "is" : "are"} on the never-issue list ` +
-            "(motor spin, flash erase or bootloader). Propose something else.",
+            "Refused, nothing was shown or written. On the never-issue list or not valid: " +
+            `${blocked.map((change) => change.blockedReason).join(" ")} Propose something else.`,
         };
       }
 
@@ -221,6 +205,9 @@ export async function executeTool(
     case "read_telemetry": {
       if (!context.isConnected()) return { content: "Error: no flight controller is connected." };
       const telemetry = await context.readTelemetry();
+      if (typeof telemetry === "string") {
+        return { content: telemetry, display: { kind: "text", text: "Read board status" } };
+      }
       const armed = (telemetry.flightModeFlags & 0x01) !== 0;
       return {
         content:
@@ -254,13 +241,19 @@ export async function executeTool(
   }
 }
 
+function parseScope(config: BetaflightConfig, kind: unknown, index: unknown): Scope | undefined {
+  if (kind === "master") return { kind };
+  if (kind !== "profile" && kind !== "rateprofile" && kind !== "battery_profile") return undefined;
+  return { kind, index: index === undefined || index === null ? activeIndex(config, kind) : Number(index) };
+}
+
 function formatBlackbox(analysis: BlackboxAnalysis, axis: string): string {
   const lines: string[] = [
-    `log: ${analysis.fileName}`,
+    `log: ${cleanText(analysis.fileName)}`,
     `duration: ${analysis.durationSeconds.toFixed(1)} s, ${analysis.frameCount} frames at ~${analysis.sampleRateHz.toFixed(0)} Hz`,
   ];
-  if (analysis.firmware) lines.push(`firmware: ${analysis.firmware}`);
-  if (analysis.craftName) lines.push(`craft: ${analysis.craftName}`);
+  if (analysis.firmware) lines.push(`firmware: ${cleanText(analysis.firmware)}`);
+  if (analysis.craftName) lines.push(`craft: ${cleanText(analysis.craftName)}`);
 
   const axes = axis === "all" ? analysis.axes : analysis.axes.filter((a) => a.name === axis);
   for (const entry of axes) {
@@ -284,6 +277,6 @@ function formatBlackbox(analysis: BlackboxAnalysis, axis: string): string {
       `  max spread between motors: ${(analysis.motors.maxImbalance * 100).toFixed(1)}%`,
     );
   }
-  if (analysis.notes.length) lines.push(`\n[notes]`, ...analysis.notes.map((note) => `  - ${note}`));
+  if (analysis.notes.length) lines.push(`\n[notes]`, ...analysis.notes.map((note) => `  - ${cleanText(note, 300)}`));
   return lines.join("\n");
 }

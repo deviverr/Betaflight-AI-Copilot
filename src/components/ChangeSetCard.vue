@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed } from "vue";
-import { renderDiff, toCliCommands } from "../core/changeset";
+import { computed, ref } from "vue";
+import { renderDiff, riskOf, toCliCommands } from "../core/changeset";
 import type { ChangeSet } from "../core/changeset";
 import type { ApprovalStatus } from "../core/store";
 
@@ -9,6 +9,8 @@ const props = defineProps<{
   status: ApprovalStatus;
   note: string;
   awaitingApproval: boolean;
+  /** The board is in use, so nothing can be applied right now. */
+  busy?: boolean;
 }>();
 
 const emit = defineEmits<{ approve: []; reject: [] }>();
@@ -19,6 +21,10 @@ const writeCount = computed(() => rows.value.filter((row) => !row.unchanged).len
 const reasons = computed(() => props.changeSet.changes.map((change) => change.reason));
 const commands = computed(() => toCliCommands(props.changeSet).join("\n"));
 const showCli = defineModel<boolean>("showCli", { default: false });
+const risk = computed(() => riskOf(props.changeSet.changes));
+/** Changes that can hurt somebody need more than one click. */
+const dangerous = computed(() => risk.value === "dangerous");
+const propsOff = ref(false);
 
 const statusLabel: Record<ApprovalStatus, string> = {
   pending: "Waiting for you",
@@ -26,6 +32,7 @@ const statusLabel: Record<ApprovalStatus, string> = {
   rejected: "Rejected",
   failed: "Failed",
   refused: "Refused",
+  unverified: "Not confirmed: check the board",
 };
 </script>
 
@@ -33,7 +40,7 @@ const statusLabel: Record<ApprovalStatus, string> = {
   <div class="changeset" :class="status">
     <header>
       <strong>{{ changeSet.title }}</strong>
-      <span class="badge" :class="changeSet.changes[0]?.risk">{{ statusLabel[status] }}</span>
+      <span class="badge" :class="risk">{{ statusLabel[status] }}</span>
       <span style="flex: 1"></span>
       <button class="ghost" @click="showCli = !showCli">
         {{ showCli ? "Hide CLI" : "Show CLI" }}
@@ -61,13 +68,20 @@ const statusLabel: Record<ApprovalStatus, string> = {
       Every value here is already set on the board. Approving this writes nothing.
     </p>
 
-    <pre v-if="showCli">{{ commands }}</pre>
+    <pre v-if="showCli || (awaitingApproval && dangerous)">{{ commands }}</pre>
+
+    <label v-if="awaitingApproval && dangerous" class="confirm">
+      <input v-model="propsOff" type="checkbox" />
+      The propellers are off, and I have read the lines above.
+    </label>
 
     <footer>
       <span class="note">{{ note }}</span>
       <template v-if="awaitingApproval">
         <button class="ghost" @click="emit('reject')">Reject</button>
-        <button class="primary" @click="emit('approve')">Apply &amp; save</button>
+        <button class="primary" :disabled="busy || (dangerous && !propsOff)" @click="emit('approve')">
+          Apply &amp; save
+        </button>
       </template>
     </footer>
   </div>

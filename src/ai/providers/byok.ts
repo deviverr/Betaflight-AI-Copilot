@@ -20,15 +20,15 @@ const STORAGE = "bf-copilot.byok";
 export const BYOK_PRESETS: { label: string; settings: Omit<ByokSettings, "apiKey"> }[] = [
   {
     label: "Anthropic",
-    settings: { flavour: "anthropic", baseUrl: "https://api.anthropic.com/v1", model: "claude-sonnet-4-5" },
+    settings: { flavour: "anthropic", baseUrl: "https://api.anthropic.com/v1", model: "claude-sonnet-5-6" },
   },
   {
     label: "OpenAI",
-    settings: { flavour: "openai-compatible", baseUrl: "https://api.openai.com/v1", model: "gpt-5" },
+    settings: { flavour: "openai-compatible", baseUrl: "https://api.openai.com/v1", model: "gpt-6.2-sol" },
   },
   {
     label: "OpenRouter (key)",
-    settings: { flavour: "openai-compatible", baseUrl: "https://openrouter.ai/api/v1", model: "anthropic/claude-sonnet-4.5" },
+    settings: { flavour: "openai-compatible", baseUrl: "https://openrouter.ai/api/v1", model: "anthropic/claude-sonnet-5.6" },
   },
   {
     label: "Groq",
@@ -61,6 +61,9 @@ export class ByokProvider implements AiProvider {
   }
 
   save(settings: ByokSettings): void {
+    if (settings.apiKey && !/^https:\/\//i.test(settings.baseUrl) && !isLoopback(settings.baseUrl)) {
+      throw new ProviderError("Use an https:// endpoint: over plain HTTP the key could be read on the way.", this.id);
+    }
     this.settings = settings;
     storage.set(STORAGE, JSON.stringify(settings));
   }
@@ -71,7 +74,7 @@ export class ByokProvider implements AiProvider {
 
   isAuthenticated(): boolean {
     // A local Ollama server needs no key.
-    return Boolean(this.settings.apiKey) || this.settings.baseUrl.includes("localhost");
+    return Boolean(this.settings.apiKey) || isLoopback(this.settings.baseUrl);
   }
 
   async login(): Promise<void> {
@@ -81,17 +84,13 @@ export class ByokProvider implements AiProvider {
   }
 
   logout(): void {
-    this.save({ ...this.settings, apiKey: "" });
+    this.settings = { ...this.settings, apiKey: "" };
     storage.remove(STORAGE);
   }
 
   async listModels(): Promise<ModelInfo[]> {
     if (this.settings.flavour === "anthropic") {
-      return [
-        { id: "claude-opus-4-5", label: "Claude Opus 4.5", supportsTools: true },
-        { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", supportsTools: true },
-        { id: "claude-haiku-4-5", label: "Claude Haiku 4.5", supportsTools: true },
-      ];
+      return this.listAnthropicModels();
     }
     try {
       const response = await fetch(`${this.settings.baseUrl.replace(/\/$/, "")}/models`, {
@@ -99,12 +98,40 @@ export class ByokProvider implements AiProvider {
       });
       if (!response.ok) throw new Error(String(response.status));
       const { data } = (await response.json()) as { data: { id: string }[] };
-      return data.map((model) => ({ id: model.id, label: model.id, supportsTools: true }));
+      const ids = new Set([this.settings.model, ...data.map((model) => model.id)].filter(Boolean));
+      return [...ids].map((id) => ({ id, label: id, supportsTools: true }));
     } catch {
       // Many OpenAI-compatible servers do not expose /models; the configured
       // model id is still usable.
       return [{ id: this.settings.model, label: this.settings.model, supportsTools: true }];
     }
+  }
+
+  private async listAnthropicModels(): Promise<ModelInfo[]> {
+    const response = await fetch(`${this.settings.baseUrl.replace(/\/$/, "")}/models?limit=100`, {
+      headers: this.anthropicHeaders(),
+    }).catch(() => null);
+    if (response?.status === 401) throw new ProviderError("Anthropic did not accept this API key.", this.id, false);
+    const body = response?.ok ? ((await response.json()) as { data?: { id: string; display_name?: string }[] }) : null;
+    const models = (body?.data ?? []).map((model) => ({
+      id: model.id,
+      label: model.display_name ?? model.id,
+      supportsTools: true,
+    }));
+    const configured = this.settings.model;
+    if (configured && !models.some((model) => model.id === configured)) {
+      models.unshift({ id: configured, label: configured, supportsTools: true });
+    }
+    return models;
+  }
+
+  private anthropicHeaders(): Record<string, string> {
+    return {
+      "x-api-key": this.settings.apiKey,
+      "anthropic-version": "2023-06-01",
+      // Required for browser-originated calls to the Anthropic API.
+      "anthropic-dangerous-direct-browser-access": "true",
+    };
   }
 
   async *chat(request: ChatRequest): AsyncGenerator<StreamEvent> {
@@ -129,16 +156,13 @@ export class ByokProvider implements AiProvider {
       signal: request.signal,
       headers: {
         "Content-Type": "application/json",
-        "x-api-key": this.settings.apiKey,
-        "anthropic-version": "2023-06-01",
-        // Required for browser-originated calls to the Anthropic API.
-        "anthropic-dangerous-direct-browser-access": "true",
+        ...this.anthropicHeaders(),
       },
       body: JSON.stringify({
         model: request.model,
         system: system || undefined,
-        max_tokens: request.maxTokens ?? 4096,
-        temperature: request.temperature ?? 0.3,
+        // Current models think before answering, and that counts here too.
+        max_tokens: request.maxTokens ?? 16000,
         stream: true,
         tools: request.tools?.map((tool) => ({
           name: tool.name,
@@ -159,7 +183,7 @@ export class ByokProvider implements AiProvider {
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
-    const blocks = new Map<number, { id: string; name: string; json: string }>();
+    const blocks = new Map<number, { block: any; json: string }>();
     let buffer = "";
     let finishReason = "stop";
 
@@ -179,39 +203,57 @@ export class ByokProvider implements AiProvider {
           continue;
         }
 
-        if (event.type === "content_block_start" && event.content_block?.type === "tool_use") {
-          blocks.set(event.index, { id: event.content_block.id, name: event.content_block.name, json: "" });
+        if (event.type === "error") {
+          throw new ProviderError(`Anthropic API error: ${event.error?.message ?? "the stream failed"}`, this.id);
+        }
+        if (event.type === "content_block_start") {
+          blocks.set(event.index, { block: { ...event.content_block }, json: "" });
         } else if (event.type === "content_block_delta") {
-          if (event.delta?.type === "text_delta") yield { type: "text", delta: event.delta.text };
-          if (event.delta?.type === "input_json_delta") {
-            const block = blocks.get(event.index);
-            if (block) block.json += event.delta.partial_json;
-          }
+          const entry = blocks.get(event.index);
+          if (!entry) continue;
+          const delta = event.delta ?? {};
+          if (delta.type === "text_delta") {
+            entry.block.text = (entry.block.text ?? "") + delta.text;
+            yield { type: "text", delta: delta.text };
+          } else if (delta.type === "input_json_delta") entry.json += delta.partial_json;
+          else if (delta.type === "thinking_delta") entry.block.thinking = (entry.block.thinking ?? "") + delta.thinking;
+          else if (delta.type === "signature_delta") entry.block.signature = delta.signature;
         } else if (event.type === "message_delta" && event.delta?.stop_reason) {
           finishReason = event.delta.stop_reason;
         }
       }
     }
 
-    for (const block of blocks.values()) {
-      const call: ToolCall = { id: block.id, name: block.name, arguments: block.json || "{}" };
-      yield { type: "tool_call", call };
+    const raw: unknown[] = [];
+    for (const { block, json } of blocks.values()) {
+      if (block.type === "tool_use") {
+        const call: ToolCall = { id: block.id, name: block.name, arguments: json || "{}" };
+        raw.push({ ...block, input: safeParse(call.arguments) });
+        yield { type: "tool_call", call };
+      } else if (block.type !== "text" || block.text) raw.push(block);
     }
+    if (raw.length) yield { type: "raw", blocks: raw };
     yield { type: "done", finishReason };
   }
 }
 
 /** Anthropic uses content blocks rather than OpenAI's flat tool message role. */
-function toAnthropicMessages(messages: ChatMessage[]): unknown[] {
-  const out: unknown[] = [];
+export function toAnthropicMessages(messages: ChatMessage[]): unknown[] {
+  const out: { role: string; content: unknown }[] = [];
   for (const message of messages) {
     if (message.role === "system") continue;
 
     if (message.role === "tool") {
-      out.push({
-        role: "user",
-        content: [{ type: "tool_result", tool_use_id: message.toolCallId, content: message.content }],
-      });
+      const result = { type: "tool_result", tool_use_id: message.toolCallId, content: message.content };
+      // Results of parallel calls belong together in one message.
+      const last = out.at(-1);
+      if (last?.role === "user" && Array.isArray(last.content)) last.content.push(result);
+      else out.push({ role: "user", content: [result] });
+      continue;
+    }
+
+    if (message.role === "assistant" && message.raw?.length) {
+      out.push({ role: "assistant", content: message.raw });
       continue;
     }
 
@@ -230,9 +272,19 @@ function toAnthropicMessages(messages: ChatMessage[]): unknown[] {
       continue;
     }
 
-    out.push({ role: message.role, content: message.content });
+    // An empty message, left by a cancelled answer, is rejected by the API.
+    if (message.content) out.push({ role: message.role, content: message.content });
   }
   return out;
+}
+
+/** True for addresses that never leave this computer. */
+function isLoopback(url: string): boolean {
+  try {
+    return ["localhost", "127.0.0.1", "[::1]"].includes(new URL(url).hostname);
+  } catch {
+    return false;
+  }
 }
 
 function safeParse(json: string): unknown {

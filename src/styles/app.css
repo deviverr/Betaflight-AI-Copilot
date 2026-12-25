@@ -231,7 +231,7 @@ pre {
 }
 .changeset.pending { border-color: var(--warn); }
 .changeset.applied { border-color: var(--accent-dim); }
-.changeset.rejected, .changeset.failed, .changeset.refused { border-color: var(--danger); }
+.changeset.rejected, .changeset.failed, .changeset.refused, .changeset.unverified { border-color: var(--danger); }
 
 .changeset header {
   padding: 10px 14px;
@@ -324,3 +324,14 @@ dialog footer { display: flex; justify-content: flex-end; gap: 8px; padding: 12p
 
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field label { font-size: 12px; color: var(--text-dim); }
+
+.changeset .confirm { display: flex; gap: 8px; align-items: center; padding: 8px 14px; font-size: 13px; }
+.changeset .confirm input { width: auto; }
+.confirm-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--warn);
+  border-radius: var(--radius);
+}

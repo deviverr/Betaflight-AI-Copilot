@@ -16,6 +16,11 @@ export interface ChatMessage {
   /** Set on `tool` messages to link the result back to its call. */
   toolCallId?: string;
   name?: string;
+  /**
+   * The answer exactly as the provider sent it. Claude models that think need
+   * their own blocks back, unchanged, while a tool loop is running.
+   */
+  raw?: unknown[];
 }
 
 export interface ToolDefinition {
@@ -28,7 +33,6 @@ export interface ChatRequest {
   messages: ChatMessage[];
   model: string;
   tools?: ToolDefinition[];
-  temperature?: number;
   maxTokens?: number;
   signal?: AbortSignal;
 }
@@ -36,6 +40,7 @@ export interface ChatRequest {
 export type StreamEvent =
   | { type: "text"; delta: string }
   | { type: "tool_call"; call: ToolCall }
+  | { type: "raw"; blocks: unknown[] }
   | { type: "done"; finishReason: string }
   | { type: "error"; message: string };
 
@@ -54,6 +59,8 @@ export interface AiProvider {
   /** True when the user must take an auth action before use. */
   readonly requiresLogin: boolean;
   isAvailable(): Promise<boolean>;
+  /** Called when the provider is selected, before `isAuthenticated`. */
+  prepare?(): Promise<void>;
   isAuthenticated(): boolean;
   login(): Promise<void>;
   logout(): void;

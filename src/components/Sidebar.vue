@@ -2,8 +2,9 @@
 import { computed, ref, onMounted } from "vue";
 import {
   state, providers, activeProvider, connect, connectDemo, disconnect, refreshConfig,
-  selectProvider, loginProvider, setModel, setMode, restoreBackup, loadBlackbox,
+  selectProvider, loginProvider, setModel, setMode, previewRestore, restoreBackup, loadBlackbox, pushSystem,
 } from "../core/store";
+import type { Backup } from "../core/backup";
 import { MODES } from "../core/permissions";
 import { downloadBackup, deleteBackup, loadBackups } from "../core/backup";
 import { BYOK_PRESETS, type ByokProvider } from "../ai/providers/byok";
@@ -28,14 +29,46 @@ onMounted(async () => {
 const toolModels = computed(() => state.models.filter((model) => model.supportsTools));
 const otherModels = computed(() => state.models.filter((model) => !model.supportsTools));
 
-function saveByok(): void {
-  byok.save({ ...byokDraft.value });
-  selectProvider("byok");
+async function saveByok(): Promise<void> {
+  try {
+    byok.save({ ...byokDraft.value });
+  } catch (error) {
+    state.providerError = error instanceof Error ? error.message : String(error);
+    return;
+  }
+  setModel(byokDraft.value.model);
+  await selectProvider("byok");
+}
+
+function forgetKey(): void {
+  byok.logout();
+  byokDraft.value.apiKey = "";
+  state.authenticated = byok.isAuthenticated();
+  state.models = [];
+}
+
+async function rereadConfig(): Promise<void> {
+  try {
+    await refreshConfig(false);
+  } catch (error) {
+    pushSystem(error instanceof Error ? error.message : String(error), "error");
+  }
+}
+
+/** The backup whose restore is waiting for a confirmation. */
+const restoring = ref<Backup | null>(null);
+const restorePreview = computed(() => (restoring.value ? previewRestore(restoring.value) : null));
+
+function confirmRestore(): void {
+  const backup = restoring.value;
+  restoring.value = null;
+  if (backup) restoreBackup(backup);
 }
 
 function applyPreset(label: string): void {
   const preset = BYOK_PRESETS.find((entry) => entry.label === label);
-  if (preset) byokDraft.value = { ...preset.settings, apiKey: byokDraft.value.apiKey };
+  // A key belongs to one provider; carrying it over would send it to another.
+  if (preset) byokDraft.value = { ...preset.settings, apiKey: "" };
 }
 
 function onDrop(event: DragEvent): void {
@@ -74,7 +107,7 @@ function removeBackup(id: string): void {
         <button v-if="!state.connected" class="primary" :disabled="!serialSupported || state.connecting" @click="connect">
           {{ state.connecting ? "Connecting…" : "Connect" }}
         </button>
-        <button v-else class="ghost" @click="disconnect">Disconnect</button>
+        <button v-else class="ghost" :disabled="Boolean(state.boardBusy)" @click="disconnect">Disconnect</button>
       </div>
 
       <button v-if="!state.connected" :disabled="state.connecting" @click="connectDemo">
@@ -98,7 +131,7 @@ function removeBackup(id: string): void {
       </p>
 
       <div v-if="state.connected" class="row">
-        <button class="ghost" :disabled="state.configLoading" @click="refreshConfig(false)">
+        <button class="ghost" :disabled="Boolean(state.boardBusy)" @click="rereadConfig">
           {{ state.configLoading ? "Reading…" : "Re-read config" }}
         </button>
         <span v-if="state.config" class="badge">{{ state.config.master.size }} settings</span>
@@ -130,6 +163,7 @@ function removeBackup(id: string): void {
         <div class="field">
           <label>Preset</label>
           <select @change="applyPreset(($event.target as HTMLSelectElement).value)">
+            <option selected disabled>Choose…</option>
             <option v-for="preset in BYOK_PRESETS" :key="preset.label">{{ preset.label }}</option>
           </select>
         </div>
@@ -145,7 +179,10 @@ function removeBackup(id: string): void {
           <label>API key (stored in this browser only)</label>
           <input v-model="byokDraft.apiKey" type="password" autocomplete="off" />
         </div>
-        <button class="primary" @click="saveByok">Save</button>
+        <div class="row">
+          <button class="primary" @click="saveByok">Save</button>
+          <button v-if="byokDraft.apiKey" class="ghost" @click="forgetKey">Forget key</button>
+        </div>
       </template>
 
       <div class="row" v-else>
@@ -184,8 +221,8 @@ function removeBackup(id: string): void {
       </select>
       <p class="hint">{{ MODES.find((mode) => mode.id === state.mode)?.description }}</p>
       <p class="hint">
-        Resource, timer, mixer and <code>defaults</code> changes always ask. Motor spin, flash erase
-        and bootloader commands are never issued in any mode.
+        Motors, failsafe, arming, receiver, battery limits and wiring always ask. Motor spin, erase,
+        reset, passthrough and bootloader commands are never issued in any mode.
       </p>
     </section>
 
@@ -226,13 +263,37 @@ function removeBackup(id: string): void {
           <button
             class="ghost"
             title="Restore to the flight controller"
-            :disabled="!state.connected"
-            @click="restoreBackup(backup)"
+            :disabled="!state.connected || Boolean(state.boardBusy)"
+            @click="restoring = backup"
           >
             ↺
           </button>
           <button class="ghost danger" title="Delete" @click="removeBackup(backup.id)">×</button>
         </div>
+      </div>
+
+      <div v-if="restoring && restorePreview" class="confirm-box">
+        <strong>Restore "{{ restoring.label }}"?</strong>
+        <template v-if="'refuse' in restorePreview">
+          <p class="hint" style="color: var(--danger)">{{ restorePreview.refuse }}</p>
+          <button class="ghost" @click="restoring = null">Close</button>
+        </template>
+        <template v-else>
+          <p class="hint">
+            From {{ new Date(restoring.createdAt).toLocaleString() }}. The board is reset to defaults, every
+            line of the backup is written, and the board restarts. The current configuration is backed up first.
+          </p>
+          <p v-for="warning in restorePreview.warnings" :key="warning" class="hint" style="color: var(--warn)">
+            {{ warning }}
+          </p>
+          <p class="hint"><strong>Take the propellers off first.</strong></p>
+          <div class="row">
+            <button class="ghost" @click="restoring = null">Cancel</button>
+            <button class="danger" :disabled="Boolean(state.boardBusy)" @click="confirmRestore">
+              Propellers are off, restore
+            </button>
+          </div>
+        </template>
       </div>
     </section>
 
