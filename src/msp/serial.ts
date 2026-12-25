@@ -31,12 +31,18 @@ export class SerialTransport {
   private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private readLoop: Promise<void> | null = null;
   private closing = false;
+  private opening = false;
 
   onData: (chunk: Uint8Array) => void = () => {};
   onClose: (reason?: string) => void = () => {};
 
   get isOpen(): boolean {
     return this.port !== null;
+  }
+
+  /** USB ids of the open port, so a reconnect only touches the same kind of device. */
+  get portInfo(): SerialPortInfo | null {
+    return this.port?.getInfo?.() ?? null;
   }
 
   /**
@@ -59,8 +65,13 @@ export class SerialTransport {
   }
 
   async open(port: SerialPort, options: SerialOptions = { baudRate: DEFAULT_BAUD }): Promise<void> {
-    if (this.port) throw new Error("Serial port already open");
-    await port.open({ baudRate: options.baudRate, bufferSize: 8192 });
+    if (this.port || this.opening) throw new Error("Serial port already open");
+    this.opening = true;
+    try {
+      await port.open({ baudRate: options.baudRate, bufferSize: 8192 });
+    } finally {
+      this.opening = false;
+    }
     this.port = port;
     this.closing = false;
     this.writer = port.writable!.getWriter();
@@ -87,7 +98,7 @@ export class SerialTransport {
         }
       } catch (error) {
         if (!this.closing) {
-          this.onClose(error instanceof Error ? error.message : String(error));
+          await this.lost(error instanceof Error ? error.message : String(error));
           return;
         }
       } finally {
@@ -100,7 +111,35 @@ export class SerialTransport {
       }
       if (streamEnded) break;
     }
-    if (!this.closing) this.onClose("Device disconnected");
+    if (!this.closing) await this.lost("Device disconnected");
+  }
+
+  /**
+   * The device went away on its own. The port object has to be released here:
+   * a board that reboots after `save` comes back on it, and opening a port that
+   * still looks open fails.
+   */
+  private async lost(reason: string): Promise<void> {
+    const port = this.port;
+    try {
+      this.reader?.releaseLock();
+    } catch {
+      // Released already.
+    }
+    this.reader = null;
+    try {
+      this.writer?.releaseLock();
+    } catch {
+      // Released already.
+    }
+    this.writer = null;
+    this.port = null;
+    this.onClose(reason);
+    try {
+      await port?.close();
+    } catch {
+      // The device is gone; there is nothing left to close.
+    }
   }
 
   async write(data: Uint8Array): Promise<void> {

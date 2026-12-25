@@ -11,6 +11,9 @@ const tuning = newChangeSet("tune", "", [
 const hardware = newChangeSet("hardware", "", [
   resolveChange(config, { kind: "set", key: "motor_poles", value: "12" }),
 ]);
+const display = newChangeSet("display", "", [
+  resolveChange(config, { kind: "set", key: "osd_units", value: "METRIC" }),
+]);
 const remap = newChangeSet("remap", "", [
   resolveChange(config, { kind: "command", key: "resource", value: "MOTOR 1 B00" }),
 ]);
@@ -29,9 +32,10 @@ describe("decide", () => {
     expect(decide("autoTune", hardware).action).toBe("ask");
   });
 
-  it("auto-applies tuning and setup in auto mode", () => {
+  it("auto-applies tuning and display setup in auto mode, but never hardware", () => {
     expect(decide("auto", tuning).action).toBe("apply");
-    expect(decide("auto", hardware).action).toBe("apply");
+    expect(decide("auto", display).action).toBe("apply");
+    expect(decide("auto", hardware).action).toBe("ask");
   });
 
   it("always asks before a resource remap, even in full auto", () => {

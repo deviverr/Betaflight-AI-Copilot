@@ -15,8 +15,9 @@ export interface AxisAnalysis {
   name: "roll" | "pitch" | "yaw";
   gyroRms: number;
   gyroPeak: number;
-  errorRms: number;
-  errorPeak: number;
+  /** Setpoint minus gyro; null when the log has no setpoint to compare with. */
+  errorRms: number | null;
+  errorPeak: number | null;
   noisePeaks: NoisePeak[];
 }
 
@@ -88,6 +89,14 @@ function headerOnlyAnalysis(fileName: string, bytes: Uint8Array, note: string): 
   };
 }
 
+/** Betaflight writes floats in the header as the hex of their bits: 0x3f800000 is 1.0. */
+export function headerFloat(text: string): number {
+  if (!/^0x[0-9a-f]{1,8}$/i.test(text.trim())) return Number(text);
+  const view = new DataView(new ArrayBuffer(4));
+  view.setUint32(0, Number(text));
+  return view.getFloat32(0);
+}
+
 function headerNotes(values: Map<string, string>): string[] {
   const notes: string[] = [];
   const interesting = [
@@ -113,11 +122,16 @@ function analyzeDecoded(fileName: string, log: DecodedLog): BlackboxAnalysis {
   const duration = timeUs.length > 1 ? (timeUs[timeUs.length - 1] - timeUs[0]) / 1e6 : 0;
   const sampleRate = duration > 0 ? log.rows.length / duration : 1e6 / (log.header.frameIntervalUs || 125);
 
-  // Gyro is logged in raw units; the header records the scale factor.
-  const gyroScale = Number(log.header.values.get("gyro_scale") ?? "0") || 0;
-  const toDegPerSec = gyroScale ? (gyroScale * 1e6) / (Math.PI / 180) / 1e6 : 1;
+  // Betaflight logs gyro in deg/s and says so with gyro_scale 1.0; older firmware logged raw units.
+  const gyroScale = headerFloat(log.header.values.get("gyro_scale") ?? "1") || 1;
+  const [motorLow, motorHigh] = (log.header.values.get("motorOutput") ?? "").split(",").map(Number);
 
-  const analysis = buildAnalysis(columns, sampleRate, toDegPerSec);
+  const analysis = buildAnalysis(columns, sampleRate, {
+    gyroScale,
+    highResolution: log.header.values.get("blackbox_high_resolution") === "1",
+    // The high end already includes motor_output_limit, so only the low end tells the protocols apart.
+    motorRange: motorHigh > motorLow ? (motorLow < 900 ? DSHOT_RANGE : PWM_RANGE) : undefined,
+  });
 
   return {
     fileName,
@@ -140,11 +154,18 @@ export function analyzeCsv(fileName: string, text: string): BlackboxAnalysis {
   const lines = text.split(/\r?\n/).filter((line) => line.trim());
   if (lines.length < 2) throw new Error("This CSV has no data rows.");
 
-  const headerCells = splitCsvLine(lines[0]).map((cell) => cell.trim().replace(/^"|"$/g, ""));
+  // Blackbox Explorer writes the log's settings, one per line, above the column names.
+  const headerRow = Math.max(0, lines.findIndex((line) => /gyro(ADC|Unfilt)?\[0\]/.test(line)));
+  const settings = new Map(lines.slice(0, headerRow).map((line) => {
+    const [key, ...rest] = splitCsvLine(line);
+    return [key.trim(), rest.join(",").trim()] as const;
+  }));
+
+  const headerCells = splitCsvLine(lines[headerRow]).map((cell) => cell.trim().replace(/^"|"$/g, ""));
   const columns = new Map<string, number[]>();
   headerCells.forEach((name) => columns.set(name, []));
 
-  for (const line of lines.slice(1)) {
+  for (const line of lines.slice(headerRow + 1)) {
     const cells = splitCsvLine(line);
     headerCells.forEach((name, index) => {
       const value = Number(cells[index]);
@@ -157,13 +178,16 @@ export function analyzeCsv(fileName: string, text: string): BlackboxAnalysis {
   const rowCount = columns.get(headerCells[0])?.length ?? 0;
   const sampleRate = duration > 0 ? rowCount / duration : 1000;
 
-  // Blackbox Explorer CSV headers are already in deg/s and carry unit suffixes.
+  // blackbox_decode adds unit suffixes to some column names.
   const normalized = new Map<string, number[]>();
   for (const [name, values] of columns) {
     normalized.set(name.replace(/\s*\([^)]*\)\s*$/, "").trim(), values);
   }
 
-  const analysis = buildAnalysis(normalized, sampleRate, 1);
+  const analysis = buildAnalysis(normalized, sampleRate, {
+    gyroScale: 1,
+    highResolution: settings.get("blackbox_high_resolution") === "1",
+  });
   return {
     fileName,
     firmware: "",
@@ -191,10 +215,21 @@ function splitCsvLine(line: string): string[] {
   return cells;
 }
 
+interface LogUnits {
+  gyroScale: number;
+  /** `blackbox_high_resolution` stores gyro and setpoint times ten. */
+  highResolution: boolean;
+  /** Motor values for 0 % and 100 %, when the log says. */
+  motorRange?: [number, number];
+}
+
+const DSHOT_RANGE: [number, number] = [48, 2047];
+const PWM_RANGE: [number, number] = [1000, 2000];
+
 function buildAnalysis(
   columns: Map<string, number[]>,
   sampleRate: number,
-  gyroScale: number,
+  units: LogUnits,
 ): { axes: AxisAnalysis[]; motors: MotorAnalysis | null; notes: string[] } {
   const notes: string[] = [];
   const axes: AxisAnalysis[] = [];
@@ -202,17 +237,20 @@ function buildAnalysis(
   AXES.forEach((name, axis) => {
     const gyro = pick(columns, [`gyroADC[${axis}]`, `gyroUnfilt[${axis}]`, `gyro[${axis}]`]);
     if (!gyro?.length) return;
-    const scaled = gyroScale === 1 ? gyro : gyro.map((value) => value * gyroScale);
+    const resolution = units.highResolution ? 0.1 : 1;
+    const scaled = gyro.map((value) => value * units.gyroScale * resolution);
 
-    const setpoint = pick(columns, [`setpoint[${axis}]`, `rcCommand[${axis}]`]) ?? [];
-    const error = setpoint.length === scaled.length ? scaled.map((value, i) => setpoint[i] - value) : scaled;
+    // rcCommand is stick position, not a rate, so it cannot stand in for the setpoint.
+    const setpoint = columns.get(`setpoint[${axis}]`);
+    const error =
+      setpoint?.length === scaled.length ? scaled.map((value, i) => setpoint[i] * resolution - value) : null;
 
     axes.push({
       name,
       gyroRms: rms(scaled),
-      gyroPeak: Math.max(...scaled.map(Math.abs)),
-      errorRms: rms(error),
-      errorPeak: Math.max(...error.map(Math.abs)),
+      gyroPeak: peakOf(scaled),
+      errorRms: error && rms(error),
+      errorPeak: error && peakOf(error),
       noisePeaks: findNoisePeaks(scaled, sampleRate),
     });
   });
@@ -225,14 +263,15 @@ function buildAnalysis(
 
   let motors: MotorAnalysis | null = null;
   if (motorColumns.length) {
-    // Motor values are DShot 0..2000 in Betaflight logs; normalise to 0..1.
-    const scale = Math.max(...motorColumns.flat()) > 1200 ? 2000 : 1;
+    // Without a header, a value no analog protocol sends (below 1000 us) means DShot.
+    const digital = motorColumns.some((motor) => motor.some((value) => value > 0 && value < 900));
+    const [low, high] = units.motorRange ?? (digital ? DSHOT_RANGE : PWM_RANGE);
     const rows = motorColumns[0].length;
     let sum = 0;
     let saturated = 0;
     let maxSpread = 0;
     for (let row = 0; row < rows; row++) {
-      const outputs = motorColumns.map((motor) => motor[row] / scale);
+      const outputs = motorColumns.map((motor) => Math.max(0, (motor[row] - low) / (high - low)));
       const mean = outputs.reduce((a, b) => a + b, 0) / outputs.length;
       sum += mean;
       if (outputs.some((value) => value > 0.95)) saturated++;
@@ -279,6 +318,11 @@ function pick(columns: Map<string, number[]>, names: string[]): number[] | undef
     if (values?.length) return values;
   }
   return undefined;
+}
+
+/** A loop, because a log has more samples than a function call takes arguments. */
+function peakOf(values: number[]): number {
+  return values.reduce((peak, value) => Math.max(peak, Math.abs(value)), 0);
 }
 
 function rms(values: number[]): number {

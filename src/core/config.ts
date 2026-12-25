@@ -6,11 +6,17 @@
  * whichever `profile N` / `rateprofile N` section most recently appeared, so
  * the parser tracks that scope as it walks the file.
  */
+import { cleanText } from "./cliPolicy";
 
 export type Scope =
   | { kind: "master" }
   | { kind: "profile"; index: number }
-  | { kind: "rateprofile"; index: number };
+  | { kind: "rateprofile"; index: number }
+  /** Betaflight 2026.6 and later. */
+  | { kind: "battery_profile"; index: number };
+
+/** The scopes that exist several times on a board, one of them active. */
+export type ProfileKind = Exclude<Scope["kind"], "master">;
 
 export interface Setting {
   key: string;
@@ -37,8 +43,10 @@ export interface BetaflightConfig {
   master: Map<string, string>;
   profiles: Map<number, Map<string, string>>;
   rateProfiles: Map<number, Map<string, string>>;
+  batteryProfiles: Map<number, Map<string, string>>;
   activeProfile: number;
   activeRateProfile: number;
+  activeBatteryProfile: number;
   directives: DirectiveLine[];
   /** True when parsed from `dump all` rather than `diff all`. */
   isFullDump: boolean;
@@ -59,8 +67,10 @@ export function emptyConfig(): BetaflightConfig {
     master: new Map(),
     profiles: new Map(),
     rateProfiles: new Map(),
+    batteryProfiles: new Map(),
     activeProfile: 0,
     activeRateProfile: 0,
+    activeBatteryProfile: 0,
     directives: [],
     isFullDump: false,
   };
@@ -69,28 +79,28 @@ export function emptyConfig(): BetaflightConfig {
 export function parseConfig(text: string): BetaflightConfig {
   const config = emptyConfig();
   config.raw = text;
-  config.isFullDump = /^#\s*dump\b/im.test(text) || /\bdefaults\s+nosave\b/i.test(text);
+  config.isFullDump = /^#\s*dump\b/im.test(text);
 
   let scope: Scope = { kind: "master" };
-  // `dump all` ends with the profile/rateprofile the board was actually on;
-  // those trailing lines are what we treat as active.
-  let lastProfileLine = -1;
-  let lastRateProfileLine = -1;
 
+  // `diff all` ends by selecting the profiles the board was actually on, so the
+  // last `profile` and `rateprofile` lines are the active ones.
   const lines = text.split(/\r?\n/);
-  lines.forEach((rawLine, index) => {
+  lines.forEach((rawLine) => {
     const line = rawLine.trim();
     if (!line) return;
 
     if (line.startsWith("#")) {
       const comment = line.replace(/^#\s*/, "");
-      if (/^Betaflight\s*\//i.test(comment)) config.firmwareLine = comment;
+      if (/^Betaflight\s*\//i.test(comment)) config.firmwareLine = cleanText(comment, 160);
       const nameMatch = comment.match(/^name:\s*(.+)$/i);
-      if (nameMatch) config.craftName = nameMatch[1].trim();
+      if (nameMatch) config.craftName = cleanText(nameMatch[1], 40);
       const profileMatch = comment.match(/^profile\s+(\d+)$/i);
       if (profileMatch) scope = { kind: "profile", index: Number(profileMatch[1]) };
       const rateMatch = comment.match(/^rateprofile\s+(\d+)$/i);
       if (rateMatch) scope = { kind: "rateprofile", index: Number(rateMatch[1]) };
+      const batteryMatch = comment.match(/^battery_profile\s+(\d+)$/i);
+      if (batteryMatch) scope = { kind: "battery_profile", index: Number(batteryMatch[1]) };
       if (/^master$/i.test(comment)) scope = { kind: "master" };
       return;
     }
@@ -110,16 +120,20 @@ export function parseConfig(text: string): BetaflightConfig {
     switch (command) {
       case "profile": {
         scope = { kind: "profile", index: Number(args) || 0 };
-        lastProfileLine = index;
         config.activeProfile = Number(args) || 0;
         ensureBucket(config.profiles, config.activeProfile);
         return;
       }
       case "rateprofile": {
         scope = { kind: "rateprofile", index: Number(args) || 0 };
-        lastRateProfileLine = index;
         config.activeRateProfile = Number(args) || 0;
         ensureBucket(config.rateProfiles, config.activeRateProfile);
+        return;
+      }
+      case "battery_profile": {
+        scope = { kind: "battery_profile", index: Number(args) || 0 };
+        config.activeBatteryProfile = Number(args) || 0;
+        ensureBucket(config.batteryProfiles, config.activeBatteryProfile);
         return;
       }
       case "board_name":
@@ -142,11 +156,6 @@ export function parseConfig(text: string): BetaflightConfig {
     }
   });
 
-  // Silence the "assigned but never read" lint while keeping the intent clear:
-  // the last profile/rateprofile directive in the file is the active one.
-  void lastProfileLine;
-  void lastRateProfileLine;
-
   return config;
 }
 
@@ -161,8 +170,21 @@ function ensureBucket(map: Map<number, Map<string, string>>, index: number): Map
 
 function bucketFor(config: BetaflightConfig, scope: Scope): Map<string, string> {
   if (scope.kind === "master") return config.master;
-  if (scope.kind === "profile") return ensureBucket(config.profiles, scope.index);
-  return ensureBucket(config.rateProfiles, scope.index);
+  return ensureBucket(bucketsOf(config, scope.kind), scope.index);
+}
+
+/** All profiles of one kind. */
+export function bucketsOf(config: BetaflightConfig, kind: ProfileKind): Map<number, Map<string, string>> {
+  if (kind === "profile") return config.profiles;
+  if (kind === "rateprofile") return config.rateProfiles;
+  return config.batteryProfiles;
+}
+
+/** The profile of one kind that the board is flying on. */
+export function activeIndex(config: BetaflightConfig, kind: ProfileKind): number {
+  if (kind === "profile") return config.activeProfile;
+  if (kind === "rateprofile") return config.activeRateProfile;
+  return config.activeBatteryProfile;
 }
 
 export function scopeKey(scope: Scope): string {
@@ -172,7 +194,10 @@ export function scopeKey(scope: Scope): string {
 /** Reads a setting, honouring the currently active profile / rate profile. */
 export function getSetting(config: BetaflightConfig, key: string, scope?: Scope): string | undefined {
   const lower = key.toLowerCase();
-  if (scope) return bucketFor(config, scope).get(lower);
+  if (scope) {
+    if (scope.kind === "master") return config.master.get(lower);
+    return bucketsOf(config, scope.kind).get(scope.index)?.get(lower);
+  }
   return (
     config.master.get(lower) ??
     config.profiles.get(config.activeProfile)?.get(lower) ??
@@ -180,15 +205,17 @@ export function getSetting(config: BetaflightConfig, key: string, scope?: Scope)
   );
 }
 
-/** Where a key lives, so a change can be emitted under the right section. */
+/**
+ * Where a key lives, so a change can be emitted under the right section. A key
+ * seen in any profile resolves to the active one: that is what the pilot flies.
+ */
 export function findScope(config: BetaflightConfig, key: string): Scope | null {
   const lower = key.toLowerCase();
   if (config.master.has(lower)) return { kind: "master" };
-  for (const [index, bucket] of config.profiles) {
-    if (bucket.has(lower)) return { kind: "profile", index };
-  }
-  for (const [index, bucket] of config.rateProfiles) {
-    if (bucket.has(lower)) return { kind: "rateprofile", index };
+  for (const kind of ["profile", "rateprofile", "battery_profile"] as const) {
+    if ([...bucketsOf(config, kind).values()].some((bucket) => bucket.has(lower))) {
+      return { kind, index: activeIndex(config, kind) };
+    }
   }
   return null;
 }
@@ -202,6 +229,11 @@ export function flattenSettings(config: BetaflightConfig): Setting[] {
   for (const [index, bucket] of config.rateProfiles) {
     for (const [key, value] of bucket) {
       out.push({ key, value, scope: { kind: "rateprofile", index } });
+    }
+  }
+  for (const [index, bucket] of config.batteryProfiles) {
+    for (const [key, value] of bucket) {
+      out.push({ key, value, scope: { kind: "battery_profile", index } });
     }
   }
   return out;

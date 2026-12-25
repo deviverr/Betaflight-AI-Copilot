@@ -27,18 +27,24 @@ function make(kind: "local" | "session") {
     available: store !== null,
     get(key: string): string | null {
       try {
-        return store ? store.getItem(key) : (fallback.get(key) ?? null);
+        return fallback.get(key) ?? store?.getItem(key) ?? null;
       } catch {
         return null;
       }
     },
-    set(key: string, value: string): void {
+    /** Returns false when the value will not outlive this tab. */
+    set(key: string, value: string): boolean {
       try {
-        if (store) store.setItem(key, value);
-        else fallback.set(key, value);
+        if (store) {
+          store.setItem(key, value);
+          fallback.delete(key);
+          return true;
+        }
       } catch {
-        fallback.set(key, value);
+        // Full or blocked; keep it for this session at least.
       }
+      fallback.set(key, value);
+      return false;
     },
     remove(key: string): void {
       try {

@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { readTag2_3S32, readTag8_4S16, parseHeader, decodeLog } from "../src/blackbox/decoder";
-import { fft, findNoisePeaks, analyzeCsv } from "../src/blackbox/analyze";
+import { fft, findNoisePeaks, analyzeCsv, analyzeFile, headerFloat } from "../src/blackbox/analyze";
 
 function stream(bytes: number[]) {
   let pos = 0;
@@ -186,5 +186,78 @@ describe("analyzeCsv", () => {
     expect(analysis.axes.find((axis) => axis.name === "roll")!.gyroPeak).toBeGreaterThan(90);
     expect(analysis.motors!.saturationRatio).toBe(1);
     expect(analysis.notes.some((note) => note.includes("95% output"))).toBe(true);
+  });
+});
+
+describe("headerFloat", () => {
+  it("reads the scale Betaflight stores as float bits", () => {
+    expect(headerFloat("0x3f800000")).toBe(1);
+    expect(headerFloat("0.5")).toBe(0.5);
+  });
+});
+
+describe("units", () => {
+  const NAMES = ["time", "gyroADC[0]", "setpoint[0]", "motor[0]"];
+
+  /** A log as Betaflight writes it, with every field as a plain signed value. */
+  function bbl(headers: string, rows: number[][]): File {
+    const all = (value: number) => NAMES.map(() => value).join();
+    const bytes = [
+      ...new TextEncoder().encode(
+        `H Field I name:${NAMES}\nH Field I signed:${all(1)}\nH Field I predictor:${all(0)}\n` +
+          `H Field I encoding:${all(0)}\nH Field P predictor:${all(0)}\nH Field P encoding:${all(0)}\n` +
+          `H gyro_scale:0x3f800000\n${headers}`,
+      ),
+    ];
+    for (const row of rows) {
+      bytes.push(0x49);
+      for (const value of row) {
+        let rest = ((value << 1) ^ (value >> 31)) >>> 0;
+        for (; rest > 127; rest >>>= 7) bytes.push((rest & 127) | 128);
+        bytes.push(rest);
+      }
+    }
+    return new File([new Uint8Array(bytes)], "log.bbl");
+  }
+  const rows = (scale: number, motor: number) =>
+    Array.from({ length: 200 }, (_, i) => [i * 500, (i % 2 ? 100 : -100) * scale, 0, motor]);
+
+  it("reports the gyro in the deg/s Betaflight logged", async () => {
+    const { axes, motors } = await analyzeFile(bbl("H motorOutput:158,2047\n", rows(1, 1047)));
+    expect(axes[0].gyroPeak).toBeCloseTo(100, 5);
+    expect(axes[0].gyroRms).toBeCloseTo(100, 5);
+    expect(axes[0].errorPeak).toBeCloseTo(100, 5);
+    expect(motors!.meanOutput).toBeCloseTo(0.5, 2);
+    expect(motors!.saturationRatio).toBe(0);
+  });
+
+  it("recognises DShot when motor_output_limit lowers the high end", async () => {
+    const { motors } = await analyzeFile(bbl("H motorOutput:158,1647\n", rows(1, 1047)));
+    expect(motors!.meanOutput).toBeCloseTo(0.5, 2);
+  });
+
+  it("undoes the factor of ten of high resolution logs", async () => {
+    const { axes } = await analyzeFile(bbl("H blackbox_high_resolution:1\n", rows(10, 1500)));
+    expect(axes[0].gyroPeak).toBeCloseTo(100, 5);
+    expect(axes[0].errorPeak).toBeCloseTo(100, 5);
+  });
+
+  it("reads a Blackbox Explorer export, with the settings above the columns", () => {
+    const csv = ['"blackbox_high_resolution",1', NAMES.map((name) => `"${name}"`).join(), ...rows(10, 1500)].join("\n");
+    const { axes, motors, frameCount } = analyzeCsv("log.csv", csv);
+    expect(frameCount).toBe(200);
+    expect(axes[0].gyroPeak).toBeCloseTo(100, 5);
+    expect(motors!.meanOutput).toBeCloseTo(0.5, 5);
+  });
+
+  it("does not call the gyro a PID error when there is no setpoint", () => {
+    const { axes } = analyzeCsv("log.csv", "time,gyroADC[0],rcCommand[0]\n0,50,500\n500,50,500");
+    expect(axes[0].errorRms).toBeNull();
+  });
+
+  it("handles a log of several minutes", () => {
+    const lines = ["time,gyroADC[0],setpoint[0],motor[0]"];
+    for (let i = 0; i < 300000; i++) lines.push(`${i * 500},${i % 100},0,1500`);
+    expect(analyzeCsv("long.csv", lines.join("\n")).axes[0].gyroPeak).toBe(99);
   });
 });

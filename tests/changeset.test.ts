@@ -23,26 +23,42 @@ describe("risk classification", () => {
     expect(classifyKey("roll_srate")).toBe("safe");
   });
 
-  it("treats hardware, power and receiver settings as moderate", () => {
-    expect(classifyKey("motor_poles")).toBe("moderate");
-    expect(classifyKey("failsafe_procedure")).toBe("moderate");
-    expect(classifyKey("vbat_min_cell_voltage")).toBe("moderate");
+  it("treats display, lights and logging as moderate", () => {
+    for (const key of ["osd_units", "vtx_power", "blackbox_sample_rate", "ledstrip_brightness"]) {
+      expect(classifyKey(key)).toBe("moderate");
+    }
   });
 
-  it("treats remapping and defaults as dangerous", () => {
+  it("treats motors, failsafe, arming, receiver, voltage and orientation as dangerous", () => {
+    for (const key of [
+      "motor_poles", "motor_output_limit", "motor_pwm_protocol", "dshot_bidir", "min_throttle", "dshot_idle_value",
+      "yaw_motors_reversed", "yaw_control_reversed", "failsafe_procedure", "gps_rescue_min_sats", "small_angle",
+      "gps_provider", "gps_set_home_point_once", "frsky_spi_tx_id", "frsky_spi_autobind", "frsky_x_rx_num", "blackbox_uart",
+      "enable_stick_arming", "auto_disarm_delay", "serialrx_provider", "rx_min_usec", "rssi_channel",
+      "vbat_min_cell_voltage", "align_board_yaw", "gyro_1_sensor_align", "yaw_spin_recovery",
+      "runaway_takeoff_prevention", "crash_recovery", "reboot_character",
+    ]) {
+      expect(classifyKey(key), key).toBe("dangerous");
+    }
+  });
+
+  it("treats remapping as dangerous", () => {
     expect(classifyCommand("resource MOTOR 1 B00")).toBe("dangerous");
-    expect(classifyCommand("defaults nosave")).toBe("dangerous");
+    expect(classifyCommand("aux 0 0 0 900 2100 0 0")).toBe("dangerous");
     expect(classifyCommand("mixer QUADX")).toBe("dangerous");
   });
 
-  it("blocks motor, bootloader and flash commands outright", () => {
-    for (const command of ["motor 1 1200", "bl", "dfu", "flash_erase", "esc4way"]) {
+  it("blocks every command that is not known configuration", () => {
+    for (const command of [
+      "motor 1 1200", "bl", "dfu", "flash_erase", "esc4way", "dshotprog 0 1", "serialpassthrough 0 115200",
+      "gpspassthrough", "defaults nosave", "save", "exit", "batch end", "dxw 0 0", "some_future_command", "",
+    ]) {
       expect(classifyCommand(command)).toBe("blocked");
     }
   });
 
-  it("defaults an unrecognised key to moderate rather than safe", () => {
-    expect(classifyKey("some_future_setting")).toBe("moderate");
+  it("always asks about a setting it does not know", () => {
+    expect(classifyKey("some_future_setting")).toBe("dangerous");
   });
 });
 
@@ -67,7 +83,40 @@ describe("resolveChange", () => {
   it("explains why a blocked command is refused", () => {
     const change = resolveChange(config, { kind: "command", key: "motor", value: "1 1200" });
     expect(change.risk).toBe("blocked");
-    expect(change.blockedReason).toMatch(/never issues it/);
+    expect(change.blockedReason).toMatch(/never issues "motor"/);
+  });
+});
+
+describe("nothing but the shown change can be sent", () => {
+  it.each([
+    ["a second command after a line feed", { kind: "set", key: "p_pitch", value: "52\nmotor 1 1500" }],
+    ["a second command after a carriage return", { kind: "set", key: "p_pitch", value: "52\rmotor 1 1500" }],
+    ["a command hidden in the name", { kind: "set", key: "p_pitch = 52\nmotor 1", value: "1500" }],
+    ["a comment that cuts the line short", { kind: "set", key: "p_pitch", value: "5 # 52" }],
+    ["tab completion", { kind: "set", key: "craft_name", value: "a?b" }],
+    ["a line the board would cut", { kind: "command", key: "aux", value: "0 ".repeat(80) }],
+    ["an empty value", { kind: "set", key: "p_pitch", value: " " }],
+    ["a feature that is neither on nor off", { kind: "feature", key: "gps", value: "disabled" }],
+    ["a command inside a feature name", { kind: "feature", key: "gps\nmotor 1 1500", value: "on" }],
+    ["arguments inside a command name", { kind: "command", key: "aux 0", value: "0 0 900 2100 0 0" }],
+  ] as const)("blocks %s", (_name, input) => {
+    const change = resolveChange(config, input);
+    expect(change.risk).toBe("blocked");
+    expect(change.blockedReason).toBeTruthy();
+    expect(toCliCommands(newChangeSet("x", "", [change]))).toEqual([]);
+  });
+
+  it("returns to the active profile, so saving does not switch it", () => {
+    const changeSet = newChangeSet("other profile", "", [
+      resolveChange(config, { kind: "set", key: "p_pitch", value: "60", scope: { kind: "profile", index: 2 } }),
+    ]);
+    changeSet.active = { profile: 0, rateprofile: 0, battery_profile: 0 };
+    expect(toCliCommands(changeSet)).toEqual(["profile 2", "set p_pitch = 60", "profile 0", "save"]);
+  });
+
+  it("changes the profile being flown, not the first one that mentions the setting", () => {
+    const onSecond = parseConfig("profile 0\nset p_pitch = 47\nprofile 1\nset d_pitch = 40\nprofile 1\n");
+    expect(resolveChange(onSecond, { kind: "set", key: "p_pitch", value: "52" }).scope).toEqual({ kind: "profile", index: 1 });
   });
 });
 

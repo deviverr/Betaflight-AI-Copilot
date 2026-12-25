@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, nextTick, watch, computed } from "vue";
+import { ref, nextTick, watch, computed, onMounted, onUnmounted } from "vue";
 import Sidebar from "./components/Sidebar.vue";
 import ChangeSetCard from "./components/ChangeSetCard.vue";
 import WizardDialog from "./components/WizardDialog.vue";
@@ -26,15 +26,18 @@ const canSend = computed(
 );
 
 watch(
-  () => state.transcript.map((entry) => (entry.kind === "assistant" ? entry.text.length : 0)).join(),
+  () => [
+    pendingApproval.value?.entryId, // The confirmation buttons appear below the proposal.
+    ...state.transcript.map((entry) => (entry.kind === "assistant" ? entry.text.length : 0)),
+  ].join(),
   async () => {
-    await nextTick();
     const element = transcriptEl.value;
     if (!element) return;
-    // Only follow the stream when the user is already at the bottom.
-    if (element.scrollHeight - element.scrollTop - element.clientHeight < 200) {
-      element.scrollTop = element.scrollHeight;
-    }
+    // Only follow the stream when the user is already at the bottom. Measured
+    // before the new entry is drawn: a proposal can be taller than any margin.
+    const following = element.scrollHeight - element.scrollTop - element.clientHeight < 200;
+    await nextTick();
+    if (following) element.scrollTop = element.scrollHeight;
   },
 );
 
@@ -52,6 +55,13 @@ function onKeydown(event: KeyboardEvent): void {
   }
 }
 
+/** Closing the tab in the middle of a write would cut the board off. */
+function warnBeforeLeaving(event: BeforeUnloadEvent): void {
+  if (state.boardBusy === "writing changes" || state.boardBusy === "restoring a backup") event.preventDefault();
+}
+onMounted(() => window.addEventListener("beforeunload", warnBeforeLeaving));
+onUnmounted(() => window.removeEventListener("beforeunload", warnBeforeLeaving));
+
 function startWizard(prompt: string): void {
   sendMessage(prompt);
 }
@@ -65,7 +75,7 @@ function startWizard(prompt: string): void {
         {{ state.mode === "manual" ? "manual approve" : state.mode === "autoTune" ? "auto tuning" : "full auto" }}
       </span>
       <span class="spacer"></span>
-      <button class="ghost" @click="clearTranscript">New conversation</button>
+      <button class="ghost" :disabled="state.busy" @click="clearTranscript">New conversation</button>
     </header>
 
     <Sidebar @wizard="wizardOpen = true" />
@@ -82,7 +92,11 @@ function startWizard(prompt: string): void {
         <template v-for="entry in state.transcript" :key="entry.id">
           <div v-if="entry.kind === 'user'" class="entry user">{{ entry.text }}</div>
 
-          <div v-else-if="entry.kind === 'assistant'" class="entry assistant">
+          <div
+            v-else-if="entry.kind === 'assistant'"
+            v-show="entry.text || entry.streaming"
+            class="entry assistant"
+          >
             {{ entry.text }}<span v-if="entry.streaming" class="cursor"></span>
           </div>
 
@@ -103,6 +117,7 @@ function startWizard(prompt: string): void {
             :status="entry.status"
             :note="entry.note"
             :awaiting-approval="pendingApproval?.entryId === entry.id"
+            :busy="Boolean(state.boardBusy)"
             @approve="approvePending"
             @reject="rejectPending()"
           />

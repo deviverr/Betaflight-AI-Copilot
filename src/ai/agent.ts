@@ -32,7 +32,8 @@ export async function* runAgent(
   const maxIterations = options.maxIterations ?? 12;
   const messages: ChatMessage[] = [
     { role: "system", content: options.systemPrompt },
-    ...history.filter((message) => message.role !== "system"),
+    // Provider-specific blocks only make sense within the turn that made them.
+    ...history.filter((message) => message.role !== "system").map((message) => ({ ...message, raw: undefined })),
   ];
 
   for (let iteration = 0; iteration < maxIterations; iteration++) {
@@ -42,6 +43,7 @@ export async function* runAgent(
     }
 
     let assistantText = "";
+    let raw: unknown[] | undefined;
     const toolCalls: ToolCall[] = [];
 
     try {
@@ -58,6 +60,8 @@ export async function* runAgent(
           yield { type: "text", text: event.delta };
         } else if (event.type === "tool_call") {
           toolCalls.push(event.call);
+        } else if (event.type === "raw") {
+          raw = event.blocks;
         } else if (event.type === "error") {
           yield { type: "error", message: event.message };
           return messages;
@@ -72,6 +76,7 @@ export async function* runAgent(
       role: "assistant",
       content: assistantText,
       toolCalls: toolCalls.length ? toolCalls : undefined,
+      raw,
     });
 
     if (!toolCalls.length) {
@@ -80,6 +85,12 @@ export async function* runAgent(
     }
 
     for (const call of toolCalls) {
+      // Stop means stop: the rest of this answer's tool calls must not run,
+      // but each still needs a result or the provider rejects the history.
+      if (options.signal?.aborted) {
+        messages.push({ role: "tool", content: "Cancelled by the user.", toolCallId: call.id, name: call.name });
+        continue;
+      }
       yield { type: "tool_start", toolName: call.name, toolArgs: call.arguments };
       let result: ToolResult;
       try {
