@@ -104,13 +104,13 @@ function removeBackup(id: string): void {
           {{ state.connected ? state.linkMode.toUpperCase() : "Disconnected" }}
         </span>
         <span v-if="state.demo" class="badge moderate">demo</span>
-        <button v-if="!state.connected" class="primary" :disabled="!serialSupported || state.connecting" @click="connect">
+        <button v-if="!state.connected" class="primary" :disabled="!serialSupported || state.connecting || Boolean(state.boardBusy)" @click="connect">
           {{ state.connecting ? "Connecting…" : "Connect" }}
         </button>
         <button v-else class="ghost" :disabled="Boolean(state.boardBusy)" @click="disconnect">Disconnect</button>
       </div>
 
-      <button v-if="!state.connected" :disabled="state.connecting" @click="connectDemo">
+      <button v-if="!state.connected" :disabled="state.connecting || Boolean(state.boardBusy)" @click="connectDemo">
         Try the demo — no hardware needed
       </button>
       <p v-if="!state.connected" class="hint">
@@ -221,7 +221,7 @@ function removeBackup(id: string): void {
       </select>
       <p class="hint">{{ MODES.find((mode) => mode.id === state.mode)?.description }}</p>
       <p class="hint">
-        Motors, failsafe, arming, receiver, battery limits and wiring always ask. Motor spin, erase,
+        Motors, failsafe, arming, receiver, GPS, battery limits, wiring and large steps always ask. Motor spin, erase,
         reset, passthrough and bootloader commands are never issued in any mode.
       </p>
     </section>

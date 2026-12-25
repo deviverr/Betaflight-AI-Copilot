@@ -64,6 +64,13 @@ export class ByokProvider implements AiProvider {
     if (settings.apiKey && !/^https:\/\//i.test(settings.baseUrl) && !isLoopback(settings.baseUrl)) {
       throw new ProviderError("Use an https:// endpoint: over plain HTTP the key could be read on the way.", this.id);
     }
+    const saved = this.settings;
+    if (settings.apiKey && settings.apiKey === saved.apiKey && originOf(settings.baseUrl) !== originOf(saved.baseUrl)) {
+      throw new ProviderError(
+        `The stored key belongs to ${originOf(saved.baseUrl)}. Enter the key for the new address, or clear the field.`,
+        this.id,
+      );
+    }
     // The endpoint can be typed by hand, so the protocol follows from it rather than from the preset.
     const flavour = /^https:\/\/api\.anthropic\.com(\/|$)/i.test(settings.baseUrl) ? "anthropic" : "openai-compatible";
     this.settings = { ...settings, flavour };
@@ -278,6 +285,14 @@ export function toAnthropicMessages(messages: ChatMessage[]): unknown[] {
     if (message.content) out.push({ role: message.role, content: message.content });
   }
   return out;
+}
+
+function originOf(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return url;
+  }
 }
 
 /** True for addresses that never leave this computer. */

@@ -139,8 +139,11 @@ export function clearTranscript(): void {
 
 // -------------------------------------------------------------- connection
 
+/** While a board restarts after a write it looks disconnected, but it is still being waited for. */
+const cannotConnect = () => Boolean(state.boardBusy) || state.connecting || link.isConnected;
+
 export async function connect(): Promise<void> {
-  state.demo = false;
+  if (cannotConnect()) return;
   await openLink();
 }
 
@@ -150,7 +153,7 @@ export async function connect(): Promise<void> {
  * against hardware; only the serial port is simulated.
  */
 export async function connectDemo(): Promise<void> {
-  state.demo = true;
+  if (cannotConnect()) return;
   simulator = new SimulatedFlightController();
   await openLink(simulator as unknown as SerialPort);
   if (state.connected) {
@@ -173,6 +176,7 @@ async function openLink(port?: SerialPort): Promise<void> {
   state.connectionError = "";
   try {
     const identity = await link.connect(undefined, port);
+    state.demo = port !== undefined;
     state.identity = shownIdentity(identity);
     state.connected = true;
     pushSystem(
@@ -265,12 +269,13 @@ async function assertCannotArm(): Promise<void> {
   }
 }
 
-async function takeBackup(label: string): Promise<Backup> {
+async function takeBackup(label: string, byAssistant = false): Promise<Backup> {
   const text = await link.cli("diff all");
   if (!isCompleteDiff(text)) {
     throw new Error("The backup did not arrive completely, so nothing was written.");
   }
   const config = parseConfig(text);
+  const earlier = loadBackups().filter((item) => !item.byAssistant);
   const backup = saveBackup({
     label: cleanText(label, 80),
     craftName: config.craftName || cleanText(link.identity?.craftName ?? "", 40),
@@ -278,8 +283,17 @@ async function takeBackup(label: string): Promise<Backup> {
     text,
     uid: link.identity?.uid,
     demo: state.demo,
+    byAssistant: byAssistant || undefined,
   });
   state.backups = loadBackups();
+  const dropped = earlier.filter((item) => !state.backups.some((kept) => kept.id === item.id));
+  if (dropped.length) {
+    pushSystem(
+      `To make room, ${dropped.length} of the oldest backups ${dropped.length === 1 ? "was" : "were"} removed from this ` +
+        "browser. Download the ones you want to keep.",
+      "warn",
+    );
+  }
   return backup;
 }
 
@@ -363,8 +377,8 @@ async function writeToBoard(job: {
   commands: string[];
   /** Runs before the first command, on the board's current state. */
   before?: (dump: BetaflightConfig) => string[];
-  /** Differences between the board and what was asked for. */
-  check: (dump: BetaflightConfig) => string[];
+  /** Reads the board and returns the differences from what was asked for. */
+  check: () => Promise<string[]>;
 }): Promise<WriteOutcome> {
   const identity = link.identity;
   if (!link.isConnected || !identity) return { status: "failed", note: "No flight controller is connected." };
@@ -394,7 +408,7 @@ async function writeToBoard(job: {
 
   try {
     await link.cliBatch(commands);
-    const wrong = job.check(await readDump());
+    const wrong = await job.check();
     if (wrong.length) throw new Error(`The board did not take the values as shown: ${few(wrong)}.`);
   } catch (error) {
     const cause =
@@ -424,7 +438,7 @@ async function writeToBoard(job: {
       };
     }
     await readConfig();
-    const wrong = job.check(await readDump());
+    const wrong = await job.check();
     if (wrong.length) {
       return {
         status: "unverified",
@@ -546,7 +560,7 @@ async function applyChangeSet(entry: ChangeSetEntry): Promise<string> {
         backupLabel: `before: ${changeSet.title}`,
         commands,
         before: (dump) => findDrift(changeSet, dump),
-        check: (dump) => readBack(changeSet, dump).wrong,
+        check: async () => readBack(changeSet, await readDump()),
       }),
     );
   } catch (error) {
@@ -555,12 +569,6 @@ async function applyChangeSet(entry: ChangeSetEntry): Promise<string> {
 
   entry.status = outcome.status;
   entry.note = outcome.note;
-  const commandLines = changeSet.changes.filter((change) => change.kind === "command");
-  if (outcome.status === "applied" && commandLines.length) {
-    entry.note +=
-      " The board accepted the command lines, but only settings and features are compared automatically: " +
-      `check ${commandLines.map((change) => change.key).join(", ")} yourself.`;
-  }
   const label = { applied: "Applied", unverified: "NOT CONFIRMED", failed: "Failed" }[outcome.status];
   return `${label}. ${entry.note}`;
 }
@@ -589,12 +597,15 @@ export async function restoreBackup(backup: Backup): Promise<void> {
   rejectPending("A backup is being restored, so this proposal no longer applies.");
   try {
     const commands = restoreCommands(backup);
-    const wanted = parseConfig(backup.text);
     const outcome = await exclusive("restoring a backup", () =>
       writeToBoard({
         backupLabel: `before restoring: ${backup.label}`,
         commands,
-        check: (dump) => restoreMismatches(wanted, dump),
+        check: async () => {
+          const text = await link.cli("diff all");
+          if (!isCompleteDiff(text)) throw new Error("The restored configuration could not be read completely.");
+          return restoreMismatches(backup.text, text);
+        },
       }),
     );
     const when = new Date(backup.createdAt).toLocaleString();
@@ -670,7 +681,7 @@ const toolContext: ToolContext = {
   saveBackup: (label) =>
     exclusive("reading", async () => {
       await ensureCli();
-      return (await takeBackup(label)).id;
+      return (await takeBackup(label, true)).id;
     }),
 };
 

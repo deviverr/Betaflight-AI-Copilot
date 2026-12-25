@@ -33,6 +33,7 @@ describe("risk classification", () => {
     for (const key of [
       "motor_poles", "motor_output_limit", "motor_pwm_protocol", "dshot_bidir", "min_throttle", "dshot_idle_value",
       "yaw_motors_reversed", "yaw_control_reversed", "failsafe_procedure", "gps_rescue_min_sats", "small_angle",
+      "gps_provider", "gps_set_home_point_once", "frsky_spi_tx_id", "frsky_spi_autobind", "frsky_x_rx_num", "blackbox_uart",
       "enable_stick_arming", "auto_disarm_delay", "serialrx_provider", "rx_min_usec", "rssi_channel",
       "vbat_min_cell_voltage", "align_board_yaw", "gyro_1_sensor_align", "yaw_spin_recovery",
       "runaway_takeoff_prevention", "crash_recovery", "reboot_character",

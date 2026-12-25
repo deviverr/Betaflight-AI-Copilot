@@ -26,6 +26,8 @@ export interface ProposedChange {
   risk: Risk;
   /** Set when the change is refused outright, explaining why. */
   blockedReason?: string;
+  /** What the new value means in plain units, where the CLI number misleads. */
+  hint?: string;
 }
 
 export interface ChangeSet {
@@ -49,7 +51,6 @@ export interface ChangeSet {
 const SAFE_SETTINGS = [
   /^[pidfs]_(roll|pitch|yaw)$/,
   /^d_(min|max)_/,
-  /^simplified_/,
   /^gyro_(lpf\d|lowpass\d?|notch\d)_/,
   /^dyn_notch_/,
   /^dterm_/,
@@ -71,20 +72,21 @@ const SAFE_SETTINGS = [
 
 /** Ordinary setup that neither moves a motor nor decides what happens on signal loss. */
 const MODERATE_SETTINGS = [
-  /^(osd|vtx|blackbox|beeper|led|ledstrip|vcd|displayport|frsky|telemetry_disabled)_/,
-  /^gps_(?!rescue)/,
+  /^(osd|vtx|blackbox|beeper|led|ledstrip|vcd|displayport|telemetry_disabled)_/,
+  /^frsky_(default_lat|default_long|gps_format|unit|vfas_precision)$/,
   /^rc_smoothing/,
   /^(craft|pilot|profile|rateprofile)_name$/,
   /^name$/,
 ];
 
 /**
- * Everything else — motor output, ESC protocol, failsafe, GPS rescue, arming,
+ * Everything else — motor output, ESC protocol, failsafe, GPS, arming,
  * receiver, voltage limits, sensor alignment, and any setting this app has
  * never heard of — always waits for a person, in every mode.
  */
 export function classifyKey(key: string): Risk {
   const lower = key.toLowerCase();
+  if (lower.endsWith("_uart")) return "dangerous"; // Can take the receiver's port away.
   if (SAFE_SETTINGS.some((pattern) => pattern.test(lower))) return "safe";
   if (MODERATE_SETTINGS.some((pattern) => pattern.test(lower))) return "moderate";
   return "dangerous";
@@ -140,6 +142,12 @@ function problemWith(change: ProposedChange): string | null {
     return (
       `The copilot never issues "${change.key}": only configuration commands are allowed. Motor spin, ` +
       "erase, bootloader, passthrough and reset commands are for you to run in Betaflight Configurator."
+    );
+  }
+  if (change.key.startsWith("simplified_")) {
+    return (
+      `${change.key} does nothing by itself: the tuning sliders only act through a command that rewrites ` +
+      "every profile, which the diff could not show. Set the PID and filter values directly."
     );
   }
   if (change.kind === "feature" && change.newValue !== "on" && change.newValue !== "off") {
@@ -226,7 +234,7 @@ function describe(change: ProposedChange): string {
   const name = change.kind === "feature" ? `feature ${change.key.toUpperCase()}` : change.key;
   if (isNoop(change)) return `${name}: ${change.newValue}`;
   const unknown = change.kind === "command" ? "(nothing set)" : "(default)";
-  return `${name}: ${change.oldValue ?? unknown} → ${change.newValue}`;
+  return `${name}: ${change.oldValue ?? unknown} → ${change.newValue}${change.hint ? ` (${change.hint})` : ""}`;
 }
 
 /** Human-readable diff lines for the approval panel. */

@@ -167,6 +167,7 @@ interface Eeprom {
   activeProfile: number;
   activeRateProfile: number;
   features: Record<string, boolean>;
+  mixer: string;
   directives: string[];
 }
 
@@ -180,6 +181,7 @@ function factorySettings(): Eeprom {
     activeProfile: 0,
     activeRateProfile: 0,
     features: { ...FEATURES },
+    mixer: "QUADX",
     directives: [...DIRECTIVES],
   };
 }
@@ -354,7 +356,13 @@ export class SimulatedFlightController {
         return `${command} ${command === "board_name" ? "SPEEDYBEEF405V4" : "SPBE"}\r\n`;
 
       case "mixer":
-        return "Mixer: QUADX\r\n";
+        if (rest.length) {
+          // Like the firmware: the first name that starts with the argument, so QUAD means QUADP.
+          const found = ["TRI", "QUADP", "QUADX", "BI"].find((name) => name.startsWith(rest[0].toUpperCase()));
+          if (!found) return this.error("mixer", `INVALID NAME: ${rest[0]}`);
+          this.ram.mixer = found;
+        }
+        return `Mixer: ${this.ram.mixer}\r\n`;
 
       case "aux":
       case "serial":
@@ -481,7 +489,7 @@ export class SimulatedFlightController {
       "# feature",
       ...Object.keys(features).filter((name) => full || !features[name]).map((name) => `feature -${name}`),
       ...Object.keys(features).filter((name) => features[name]).map((name) => `feature ${name}`), "",
-      "# mixer", "mixer QUADX", "",
+      "# mixer", `mixer ${this.ram.mixer}`, "",
       ...this.ram.directives.filter((line) => !line.startsWith("resource")), "",
       "# master", ...settings(master, MASTER_DEFAULTS), "",
     );

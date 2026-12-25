@@ -31,6 +31,7 @@ export class SerialTransport {
   private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private readLoop: Promise<void> | null = null;
   private closing = false;
+  private opening = false;
 
   onData: (chunk: Uint8Array) => void = () => {};
   onClose: (reason?: string) => void = () => {};
@@ -64,8 +65,13 @@ export class SerialTransport {
   }
 
   async open(port: SerialPort, options: SerialOptions = { baudRate: DEFAULT_BAUD }): Promise<void> {
-    if (this.port) throw new Error("Serial port already open");
-    await port.open({ baudRate: options.baudRate, bufferSize: 8192 });
+    if (this.port || this.opening) throw new Error("Serial port already open");
+    this.opening = true;
+    try {
+      await port.open({ baudRate: options.baudRate, bufferSize: 8192 });
+    } finally {
+      this.opening = false;
+    }
     this.port = port;
     this.closing = false;
     this.writer = port.writable!.getWriter();

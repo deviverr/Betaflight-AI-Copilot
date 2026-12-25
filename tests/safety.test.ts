@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SimulatedFlightController } from "../src/msp/simulator";
-import { newChangeSet, resolveChange, toCliCommands, type ProposedChange } from "../src/core/changeset";
+import { newChangeSet, renderDiff, resolveChange, toCliCommands, type ProposedChange } from "../src/core/changeset";
 import { parseConfig } from "../src/core/config";
 import { loadBackups, saveBackup } from "../src/core/backup";
 import { isCompleteDiff, restoreLines } from "../src/core/cliPolicy";
-import { normalizeValue, parseSettingInfo } from "../src/core/verify";
+import { currentValue, normalizeValue, parseSettingInfo, restoreMismatches } from "../src/core/verify";
 import { storage } from "../src/core/storage";
 import {
-  approvePending, clearTranscript, connect, disconnect, link, pendingApproval, previewRestore, reboot,
+  approvePending, clearTranscript, connect, connectDemo, disconnect, link, pendingApproval, previewRestore, reboot,
   refreshConfig, rejectPending, restoreBackup, setMode, state, submitChangeSet,
 } from "../src/core/store";
 
@@ -270,6 +270,65 @@ describe("a write that goes wrong", () => {
   });
 });
 
+describe("command lines", () => {
+  const mixer = (value: string) => propose({ kind: "command", key: "mixer", value });
+
+  it("are read back like settings", async () => {
+    expect(await approved(mixer("QUADP"))).toMatch(/^Applied\./);
+    expect(state.config!.mixer).toBe("QUADP");
+  });
+
+  it("are not saved when the board took them as something else", async () => {
+    // The firmware matches by prefix: QUAD selects QUADP, without an error.
+    const outcome = await approved(mixer("QUAD"));
+    expect(outcome).toMatch(/^Failed\..*mixer is QUADP, not QUAD\b/s);
+    expect(board.writes()).not.toContain("save");
+    expect(state.config!.mixer).toBe("QUADX");
+  });
+
+  it("show the entry they replace", () => {
+    const dump = parseConfig("vtxtable band 1 ONE A FACTORY 5865\nvtxtable band 3 THREE E FACTORY 5705\nbeeper -RX_LOST");
+    const before = (key: string, value: string) =>
+      currentValue(dump, resolveChange(dump, { kind: "command", key, value }));
+    expect(before("vtxtable", "band 3 NEW E FACTORY 5700")).toMatch(/^band 3 THREE/);
+    expect(before("beeper", "RX_LOST")).toBe("-RX_LOST");
+  });
+});
+
+describe("while the board restarts", () => {
+  it("does not let the demo or a second connection take its place", async () => {
+    Object.assign(reboot, { waitMs: 150 });
+    const outcome = approved();
+    await until(() => Boolean(state.boardBusy) && !state.connected && board.lines.includes("save"));
+    await Promise.all([connectDemo(), connect()]);
+    expect(state.demo).toBe(false);
+    expect(await outcome).toMatch(/^Applied\./);
+    expect(state.demo).toBe(false);
+  });
+});
+
+describe("large steps", () => {
+  it.each([["d_roll", "0"], ["d_roll", "90"], ["p_pitch", "10"]])("always ask: %s = %s", async (key, value) => {
+    setMode("auto");
+    const outcome = submitChangeSet(propose({ key, value }));
+    await Promise.race([outcome, until(() => pendingApproval.value !== null)]);
+    expect(pendingApproval.value).not.toBeNull();
+    expect(board.writes()).toEqual([]);
+    rejectPending();
+    await outcome;
+  });
+});
+
+describe("rates", () => {
+  it("are shown in deg/s, since ACTUAL rates are stored in tens", async () => {
+    const outcome = submitChangeSet(propose({ key: "rates_type", value: "ACTUAL" }, { key: "roll_srate", value: "70" }));
+    await Promise.race([outcome, until(() => pendingApproval.value !== null)]);
+    expect(renderDiff(card().changeSet).map((line) => line.text).join()).toMatch(/70 \(700 deg\/s at full stick\)/);
+    rejectPending();
+    await outcome;
+  });
+});
+
 describe("restoring a backup", { timeout: 30000 }, () => {
   it("brings the previous configuration back, after backing up the current one", async () => {
     await approved(propose({ key: "p_pitch", value: "52" }, { key: "throttle_boost", value: "8" }));
@@ -309,6 +368,34 @@ describe("restoring a backup", { timeout: 30000 }, () => {
     expect(state.transcript.at(-1)).toMatchObject({ level: "error" });
     expect(board.writes()).not.toContain("save");
     expect(await pitch()).toBe("52");
+  });
+
+  it("compares every line, not only settings", async () => {
+    await approved();
+    const [good] = loadBackups();
+    board.writes();
+    // The simulated board, like the real one, takes QUAD as QUADP without an error.
+    await restoreBackup({ ...good, text: good.text.replace("mixer QUADX", "mixer QUAD") });
+    expect(state.transcript.at(-1)).toMatchObject({ level: "error", text: expect.stringMatching(/mixer QUAD/) });
+    expect(board.writes()).not.toContain("save");
+  });
+
+  it("finds missing, extra and misplaced lines", () => {
+    const diff = "profile 0\nset p_pitch = 50\nprofile 1\nset p_pitch = 60\nprofile 0\naux 0 0 0 1700 2100 0 0";
+    expect(restoreMismatches(diff, diff)).toEqual([]);
+    expect(restoreMismatches(diff, diff.replace("1700 2100", "900 900"))).toHaveLength(2);
+    expect(restoreMismatches(diff, `${diff}\nset small_angle = 180`)).toHaveLength(1);
+    expect(restoreMismatches(diff, diff.replace(/profile 0\naux/, "profile 1\naux"))).toHaveLength(2);
+    expect(restoreMismatches(diff, diff.replace("= 50", "= 60").replace("= 60\nprofile 0", "= 50\nprofile 0"))).toHaveLength(4);
+  });
+
+  it("leaves out a name the CLI cannot take back, and says so", async () => {
+    await approved();
+    const [good] = loadBackups();
+    const named = { ...good, text: good.text.replace("# master", "# master\r\nset pilot_name = Quad #2") };
+    expect(previewRestore(named)).toMatchObject({ warnings: [expect.stringMatching(/left out: set pilot_name/)] });
+    expect(restoreLines(named.text).join()).not.toContain("pilot_name");
+    expect(() => restoreLines("set serialrx_provider = SBUS # x")).toThrow(/cannot take/);
   });
 
   it("does not run a command planted in a stored backup", () => {
@@ -374,6 +461,14 @@ describe("reading `get` output", () => {
 });
 
 describe("backups", () => {
+  it("keeps the ones taken before writes when the model saves many", () => {
+    const base = { craftName: "", firmware: "", uid: "u" };
+    saveBackup({ ...base, label: "before a write", text: "good" });
+    for (let i = 0; i < 40; i++) saveBackup({ ...base, label: `model ${i}`, text: `t${i}`, byAssistant: true });
+    saveBackup({ ...base, label: "again", text: "t39", byAssistant: true });
+    expect(loadBackups().map((backup) => backup.label)).toEqual(["model 39", "model 38", "model 37", "before a write"]);
+  });
+
   it("drops the oldest ones when the browser runs out of space", () => {
     const set = storage.set;
     const text = "x".repeat(1000);

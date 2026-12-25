@@ -35,7 +35,7 @@ export const MODES: ModeInfo[] = [
     label: "Full auto",
     description:
       "Tuning, OSD, LED, beeper, VTX and logging changes apply on their own. Motors, failsafe, arming, " +
-      "receiver, battery limits, features and wiring still ask.",
+      "receiver, GPS, battery limits, features, wiring and large steps still ask.",
     autoUpTo: "moderate",
   },
 ];
@@ -67,7 +67,7 @@ export function decide(mode: PermissionMode, changeSet: ChangeSet): Decision {
   if (risk === "dangerous") {
     return {
       action: "ask",
-      reason: "This touches motors, failsafe, arming, receiver, power or wiring, so it always waits for you.",
+      reason: "This is a large step, or touches motors, failsafe, arming, receiver, GPS, power or wiring, so it always waits for you.",
     };
   }
 

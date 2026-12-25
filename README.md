@@ -132,23 +132,24 @@ in the prompt.
 |---|---|---|
 | **Manual approve** (default) | nothing | everything |
 | **Auto-apply tuning** | PID, filter and rate changes | everything else |
-| **Full auto** | tuning, plus OSD, LED, beeper, VTX, GPS and logging | motors, failsafe, arming, receiver, battery limits, features, wiring |
+| **Full auto** | tuning, plus OSD, LED, beeper, VTX and logging | motors, failsafe, arming, receiver, GPS, battery limits, features, wiring |
 
 ### Risk tiers
 
 Every proposed setting is classified before it is shown to you, by exact name:
 
 - **safe**: tuning knobs. Wrong values fly badly; they do nothing on the bench
-  and the backup undoes them.
-- **moderate**: OSD, LED, beeper, VTX, GPS (except GPS rescue), logging, names.
-- **dangerous**: motor output and ESC protocol, failsafe, GPS rescue, arming,
+  and the backup undoes them. Switching one off, or more than doubling or halving
+  it, counts as dangerous.
+- **moderate**: OSD, LED, beeper, VTX, logging, names.
+- **dangerous**: motor output and ESC protocol, failsafe, GPS, arming,
   receiver, voltage limits, features, `resource`, `timer`, `mixer`, `serial`,
   `aux` and the like, and **every setting the app does not know**. These always
   wait for you, in every mode, and need a second confirmation that the
   propellers are off.
 - **blocked**: any command that is not on the short list of configuration
   commands. That includes `motor`, `bl`, `dfu`, `msc`, `flash_erase`, passthrough
-  commands and `defaults`. **Never issued in any mode on the model's request.**
+  commands, `defaults` and the `simplified_*` tuning sliders. **Never issued in any mode on the model's request.**
   Only a restore, which you confirm, uses `defaults nosave`.
 
 ### The other guarantees
@@ -168,8 +169,9 @@ Every proposed setting is classified before it is shown to you, by exact name:
   incomplete or the browser cannot store it, nothing is written.
 - **All or nothing.** If the firmware rejects one line, the rest is not sent and
   the board is restarted without saving, which discards the lines before it.
-- **Read back.** Values are read from the board before `save` and again after the
-  restart, from the same board. If that is not possible, for example because the
+- **Read back.** Values and command lines are read from the board before `save` and
+  again after the restart, from the same board. A restore compares every line of
+  the backup. If that is not possible, for example because the
   cable came out, the change is marked **Not confirmed: check the board** instead
   of applied.
 - **Restore asks too.** It shows what will happen, refuses an incomplete backup,
@@ -441,7 +443,7 @@ and does not change the shape of a noise spectrum.
 
 ```bash
 npm run dev         # dev server with hot reload
-npm test            # 123 tests
+npm test            # 215 tests
 npm run test:watch
 npm run typecheck   # vue-tsc, strict
 npm run build

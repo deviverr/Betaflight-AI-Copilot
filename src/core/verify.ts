@@ -16,6 +16,7 @@ import {
   type Scope,
 } from "./config";
 import type { ChangeSet, ProposedChange } from "./changeset";
+import { restoreLines } from "./cliPolicy";
 
 export interface SettingInfo {
   section: Scope["kind"];
@@ -84,8 +85,17 @@ const ENTRY_ARGUMENTS: Record<string, number> = {
   map: 0, board_name: 0, manufacturer_id: 0, mixer: 0,
   aux: 1, serial: 1, adjrange: 1, rxrange: 1, rxfail: 1, led: 1, color: 1,
   vtx: 1, servo: 1, mmix: 1, smix: 1, timer: 1,
-  resource: 2, dma: 2, mode_color: 2, vtxtable: 1,
+  resource: 2, dma: 2, mode_color: 2, vtxtable: 1, beeper: 1,
 };
+
+/** The words that say which entry a command line edits. */
+function entryOf(command: string, args: string): string {
+  const list = words(args);
+  // `vtxtable band 3 ...` names one of several bands; `beeper -X` and `beeper X` are one switch.
+  const count = command === "vtxtable" && list[0] === "band" ? 2 : (ENTRY_ARGUMENTS[command] ?? list.length);
+  const entry = list.slice(0, count).join(" ");
+  return command === "beeper" ? entry.replace(/^-/, "") : entry;
+}
 
 const words = (text: string) => text.trim().toLowerCase().split(/\s+/).filter(Boolean);
 
@@ -99,12 +109,27 @@ export function currentValue(config: BetaflightConfig, change: ProposedChange): 
   if (change.key === "mixer") return config.mixer || undefined;
   if (change.key === "board_name") return config.boardName || undefined;
   if (change.key === "manufacturer_id") return config.manufacturerId || undefined;
-  const count = ENTRY_ARGUMENTS[change.key];
-  if (count === undefined) return undefined;
-  const entry = words(change.newValue).slice(0, count).join(" ");
-  return config.directives.find(
-    (line) => line.command === change.key && words(line.args).slice(0, count).join(" ") === entry,
-  )?.args;
+  const entry = entryOf(change.key, change.newValue);
+  return config.directives.find((line) => line.command === change.key && entryOf(line.command, line.args) === entry)?.args;
+}
+
+/** Switching a tuning value off, or more than doubling or halving it, is not fine tuning. */
+function isLargeStep(change: ProposedChange): boolean {
+  const from = Math.abs(Number(change.oldValue));
+  const to = Math.abs(Number(change.newValue));
+  if (!Number.isFinite(from) || !Number.isFinite(to) || from === to || from === 0) return false;
+  return to === 0 || to > from * 2 || to < from / 2;
+}
+
+/** ACTUAL and QUICK rates are stored in tens of deg/s, which is easy to get wrong by a factor of ten. */
+function rateHint(change: ProposedChange, changes: ProposedChange[], dump: BetaflightConfig): string | undefined {
+  const part = change.key.match(/^(?:roll|pitch|yaw)_(rc_rate|srate)$/)?.[1];
+  if (!part || change.kind !== "set") return undefined;
+  const chosen = changes.find((other) => other.key === "rates_type" && scopeKey(other.scope) === scopeKey(change.scope));
+  const type = (chosen?.newValue ?? getSetting(dump, "rates_type", change.scope))?.toUpperCase();
+  const rate = `${Number(change.newValue) * 10} deg/s`;
+  if (part === "srate" && (type === "ACTUAL" || type === "QUICK")) return `${rate} at full stick`;
+  return part === "rc_rate" && type === "ACTUAL" ? `${rate} around centre` : undefined;
 }
 
 /**
@@ -153,15 +178,19 @@ export function checkAgainstBoard(
       problems.push(`${change.key}: its current value could not be read`);
     }
 
+    if (change.risk === "safe" && isLargeStep(change)) change.risk = "dangerous";
+
     // Two values for one setting would make the diff show both and keep one.
     const target =
       change.kind === "command"
-        ? `${change.key} ${words(change.newValue).slice(0, ENTRY_ARGUMENTS[change.key] ?? 99).join(" ")}`
+        ? `${change.key} ${entryOf(change.key, change.newValue)}`
         : `${change.kind} ${scopeKey(change.scope)} ${change.key}`;
     if (seen.has(target)) problems.push(`${change.key} is listed more than once`);
     seen.add(target);
     return change;
   });
+
+  for (const change of changes) change.hint = rateHint(change, changes, dump);
 
   return {
     changeSet: {
@@ -185,47 +214,54 @@ export function findDrift(changeSet: ChangeSet, dump: BetaflightConfig): string[
 }
 
 /**
- * Compares a full dump with what the change set asked for. `wrong` holds
- * settings and features that differ. `unread` holds command lines the board
- * accepted but prints in another form, so they cannot be confirmed here.
+ * Compares a full dump with what the change set asked for. Command lines count
+ * too: the firmware takes `mixer QUAD` as QUADP and clears an `aux` line it does
+ * not understand, both without an error.
  */
-export function readBack(changeSet: ChangeSet, dump: BetaflightConfig): { wrong: string[]; unread: string[] } {
+export function readBack(changeSet: ChangeSet, dump: BetaflightConfig): string[] {
   const wrong: string[] = [];
-  const unread: string[] = [];
   for (const change of changeSet.changes) {
     const actual = currentValue(dump, change);
-    if (change.kind === "command") {
-      if (words(actual ?? "").join(" ") !== words(change.newValue).join(" ")) {
-        unread.push(`${change.key} ${change.newValue}`);
-      }
-    } else if (actual !== change.newValue) {
-      wrong.push(`${change.key} is ${actual ?? "missing"}, not ${change.newValue}`);
-    }
+    const same =
+      change.kind === "command"
+        ? words(actual ?? "").join(" ") === words(change.newValue).join(" ")
+        : actual === change.newValue;
+    if (!same) wrong.push(`${change.key} is ${actual ?? "missing"}, not ${change.newValue}`);
   }
   const active = changeSet.active;
   if (active && active.profile !== dump.activeProfile) wrong.push(`the active profile is ${dump.activeProfile}`);
   if (active && active.rateprofile !== dump.activeRateProfile) {
     wrong.push(`the active rate profile is ${dump.activeRateProfile}`);
   }
-  return { wrong, unread };
+  return wrong;
 }
 
-/** Settings from a backup that a full dump does not hold after replaying it. */
-export function restoreMismatches(backup: BetaflightConfig, dump: BetaflightConfig): string[] {
-  const wrong: string[] = [];
-  const compare = (label: string, wanted: Map<string, string>, actual: Map<string, string> | undefined) => {
-    for (const [key, value] of wanted) {
-      if (actual?.get(key) !== value) wrong.push(`${label}${key} is ${actual?.get(key) ?? "missing"}, not ${value}`);
-    }
-  };
-  compare("", backup.master, dump.master);
-  for (const kind of ["profile", "rateprofile", "battery_profile"] as const) {
-    for (const [index, bucket] of bucketsOf(backup, kind)) {
-      compare(`${kind} ${index}: `, bucket, bucketsOf(dump, kind).get(index));
-    }
+/** Every line of a `diff all`, each with the profile it belongs to, plus the profiles selected at the end. */
+function scopedLines(text: string): Set<string> {
+  const lines = new Set<string>();
+  const selected = new Map<string, string>();
+  let scope = "";
+  for (const line of restoreLines(text)) {
+    const profile = line.match(/^(profile|rateprofile|battery_profile) (\d+)$/i);
+    if (profile) {
+      selected.set(profile[1].toLowerCase(), profile[2]);
+      scope = `${line.toLowerCase()}: `;
+    } else lines.add(line.toLowerCase().startsWith("set ") ? scope + line : line);
   }
-  for (const [name, enabled] of backup.features) {
-    if (dump.features.get(name) !== enabled) wrong.push(`feature ${name} is not ${enabled ? "on" : "off"}`);
-  }
-  return wrong;
+  for (const [kind, index] of selected) lines.add(`active ${kind} ${index}`);
+  return lines;
+}
+
+/**
+ * What differs between a backup and a `diff all` taken after replaying it. The
+ * same firmware prints the same configuration the same way, so every line has
+ * to match, in both directions.
+ */
+export function restoreMismatches(backupText: string, boardText: string): string[] {
+  const wanted = scopedLines(backupText);
+  const actual = scopedLines(boardText);
+  return [
+    ...[...wanted].filter((line) => !actual.has(line)).map((line) => `"${line}" is missing`),
+    ...[...actual].filter((line) => !wanted.has(line)).map((line) => `"${line}" is not in the backup`),
+  ];
 }

@@ -63,7 +63,7 @@ export const MODERATE_COMMANDS = new Set(["beeper", "led", "color", "mode_color"
 /** Commands that remap hardware, arming, failsafe or controls. Always confirmed by a person. */
 export const DANGEROUS_COMMANDS = new Set([
   "resource", "timer", "dma", "mixer", "mmix", "smix", "servo", "map", "serial",
-  "aux", "adjrange", "rxrange", "rxfail", "board_name", "manufacturer_id", "simplified_tuning",
+  "aux", "adjrange", "rxrange", "rxfail", "board_name", "manufacturer_id",
 ]);
 
 /** Heads that appear in a `diff all` and are replayed when a backup is restored. */
@@ -81,7 +81,19 @@ const RESTORE_SKIPPED = new Set(["batch", "defaults", "save", "mcu_id", "signatu
  * would not, since backups live in browser storage.
  */
 export function restoreLines(text: string): string[] {
+  return splitBackup(text).lines;
+}
+
+/**
+ * Free-text names are the one place where a board may hold characters its own
+ * CLI cannot take back. They are left out, and named so the user can be told,
+ * rather than making the whole backup useless.
+ */
+const NAME_LINE = /^set [a-z0-9_]*name\s*=/i;
+
+export function splitBackup(text: string): { lines: string[]; skippedNames: string[] } {
   const lines: string[] = [];
+  const skippedNames: string[] = [];
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
@@ -91,12 +103,16 @@ export function restoreLines(text: string): string[] {
       throw new Error(`The backup contains "${line.slice(0, 60)}", which is not a configuration line.`);
     }
     // Long lines are legitimate here (vtxtable), so only the character set is checked.
-    if (!PLAIN_TEXT.test(line)) {
+    if (!PLAIN_TEXT.test(line) || /[#?]/.test(line)) {
+      if (NAME_LINE.test(line)) {
+        skippedNames.push(cleanText(line));
+        continue;
+      }
       throw new Error(`The backup line "${line.slice(0, 60)}" contains characters the CLI cannot take.`);
     }
     lines.push(line);
   }
-  return lines;
+  return { lines, skippedNames };
 }
 
 /** True when a `diff all` arrived whole. Betaflight ends it with `save`. */

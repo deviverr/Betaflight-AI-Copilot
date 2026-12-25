@@ -54,6 +54,14 @@ describe("your own key", () => {
     expect(() => provider.save({ ...settings, baseUrl: "http://localhost:11434/v1" })).not.toThrow();
   });
 
+  it("does not send a stored key to another address", () => {
+    const provider = new ByokProvider();
+    provider.save(settings);
+    expect(() => provider.save({ ...settings, baseUrl: "https://llm.example.com/v1" })).toThrow(/belongs to https:\/\/api\.anthropic\.com/);
+    expect(provider.settings.baseUrl).toBe(settings.baseUrl);
+    expect(() => provider.save({ ...settings, baseUrl: "https://llm.example.com/v1", apiKey: "another" })).not.toThrow();
+  });
+
   it("forgets the key", () => {
     const provider = new ByokProvider();
     provider.save(settings);

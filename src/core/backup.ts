@@ -6,7 +6,7 @@
  */
 import { storage } from "./storage";
 import { parseConfig } from "./config";
-import { restoreLines } from "./cliPolicy";
+import { cleanText, restoreLines, splitBackup } from "./cliPolicy";
 
 export interface Backup {
   id: string;
@@ -20,10 +20,13 @@ export interface Backup {
   uid?: string;
   /** Taken from the built-in simulator, not from an aircraft. */
   demo?: boolean;
+  /** Asked for by the model, not taken before a write. Only a few of these are kept. */
+  byAssistant?: boolean;
 }
 
 const KEY = "bf-copilot.backups";
 const MAX_BACKUPS = 25;
+const MAX_BY_ASSISTANT = 3;
 
 export function loadBackups(): Backup[] {
   try {
@@ -51,7 +54,14 @@ export function saveBackup(input: Omit<Backup, "id" | "createdAt">): Backup {
     id: `bk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
     createdAt: Date.now(),
   };
-  const others = loadBackups();
+  let others = loadBackups();
+  if (input.byAssistant) {
+    const same = others.find((other) => other.text === input.text && other.uid === input.uid);
+    if (same) return same;
+    // A model that keeps saving must not push out the backups taken before writes.
+    const own = others.filter((other) => other.byAssistant).slice(0, MAX_BY_ASSISTANT - 1);
+    others = others.filter((other) => !other.byAssistant || own.includes(other));
+  }
   if (!persist([backup, ...others])) {
     persist(others);
     throw new Error(
@@ -107,7 +117,12 @@ export function checkRestoreTarget(
     warnings.push("It was not taken from this very board. Motor direction, receiver and tune may not match.");
   }
   if (backup.firmware !== target.firmware) {
-    warnings.push("It was taken on a different firmware build. If the board rejects a line, nothing is saved.");
+    warnings.push(
+      "It was taken on a different firmware build. If the board does not end up exactly as in the backup, nothing is saved.",
+    );
+  }
+  for (const line of splitBackup(backup.text).skippedNames) {
+    warnings.push(`The CLI cannot take this line back, so it is left out: ${cleanText(line, 60)}`);
   }
   return { warnings };
 }
